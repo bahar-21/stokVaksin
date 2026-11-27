@@ -1,1342 +1,234 @@
 <!DOCTYPE html>
-<html lang="id">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>VaxTrack Cloud - Pro Reporting</title>
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="mobile-web-app-capable" content="yes">
-    <meta name="theme-color" content="#059669">
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
-    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
-    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-</head>
-<body class="bg-slate-50 text-slate-800 antialiased">
-
-    <div id="root"></div>
-
-    <script type="text/babel">
-        const { useState, useEffect, useRef } = React;
-
-        // ==========================================
-        // KONFIGURASI
-        const GAS_URL = "https://script.google.com/macros/s/AKfycbzYRWtMss4mafbjt9jYTcVi38x6vuJR6Izs2EC1qZPkTOSRuMXlPNwjWuE-09t5nMOJ/exec"; 
-        // ==========================================
-
-        // ==========================================
-        // UTILITY & DATABASE
-        // ==========================================
-        const mergeUnique = (oldData, newData) => {
-            const map = new Map();
-            [...oldData, ...newData].forEach(item => {
-                if(item && item.id) map.set(item.id, item);
-            });
-            return Array.from(map.values());
-        };
-
-        const createStableId = (prefix, data) => {
-            const str = Object.values(data).join('|');
-            let hash = 0;
-            for (let i = 0; i < str.length; i++) {
-                hash = ((hash << 5) - hash) + str.charCodeAt(i);
-                hash |= 0; 
-            }
-            return `${prefix}-${Math.abs(hash)}`;
-        };
-
-        const dbName = "VaxTrackDB_v3"; 
-        const storeNames = ["master", "transactions"];
-
-        const initDB = () => {
-            return new Promise((resolve, reject) => {
-                const request = indexedDB.open(dbName, 1);
-                request.onupgradeneeded = (e) => {
-                    const db = e.target.result;
-                    storeNames.forEach(name => {
-                        if (!db.objectStoreNames.contains(name)) {
-                            db.createObjectStore(name, { keyPath: "id" });
-                        }
-                    });
-                };
-                request.onsuccess = () => resolve(request.result);
-                request.onerror = () => reject("IndexedDB Error");
-            });
-        };
-
-        const dbOp = async (storeName, mode, operation) => {
-            const db = await initDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(storeName, mode);
-                const store = tx.objectStore(storeName);
-                const request = operation(store);
-                request.onsuccess = () => resolve(request.result);
-                request.onerror = () => reject(request.error);
-            });
-        };
-
-        const saveToLocal = async (storeName, data) => {
-            if (Array.isArray(data)) {
-                for (const item of data) {
-                    await dbOp(storeName, "readwrite", s => s.put(item));
-                }
-            } else {
-                await dbOp(storeName, "readwrite", s => s.put(data));
-            }
-        };
-
-        // Ganti SELURUH isi store dengan data baru (hapus data lama + simpan data baru dalam 1 transaksi)
-        const replaceLocal = async (storeName, data) => {
-            const db = await initDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(storeName, "readwrite");
-                const store = tx.objectStore(storeName);
-                store.clear();
-                data.forEach(item => store.put(item));
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-                tx.onabort = () => reject(tx.error);
-            });
-        };
-
-        // ---- Antrean kirim (outbox): data yang gagal terkirim ke cloud disimpan di sini lalu dicoba lagi otomatis
-        const OUTBOX_KEY = 'vaxtrack_outbox_v1';
-        const loadOutbox = () => { try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch (e) { return []; } };
-        const saveOutbox = (list) => { try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(list)); } catch (e) {} };
-
-        // Kirim satu data ke cloud, baca respons server. Return { ok, lotId?, error? }
-        const postToCloud = async (payload) => {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 30000);
-            try {
-                const res = await fetch(GAS_URL, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                    body: JSON.stringify(payload),
-                    signal: ctrl.signal
-                });
-                const text = await res.text();
-                let json = null;
-                try { json = JSON.parse(text); } catch (e) {}
-                if (json && typeof json === 'object') return json.ok ? json : { ok: false, error: json.error || 'Server menolak data' };
-                if (/^\s*success/i.test(text)) return { ok: true };   // kompatibel dengan Code.gs lama
-                return { ok: false, error: text.slice(0, 120) };
-            } catch (e) {
-                return { ok: false, error: String(e) };
-            } finally {
-                clearTimeout(timer);
-            }
-        };
-
-        const getFromLocal = async (storeName) => {
-            return new Promise((resolve) => {
-                dbOp(storeName, "readonly", s => s.getAll()).then(resolve);
-            });
-        };
-
-        // ==========================================
-        // ICONS
-        // ==========================================
-        const Package = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>);
-        const ArrowLeftRight = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>);
-        const PlusCircle = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>);
-        const Search = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>);
-        const TrendingUp = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>);
-        const TrendingDown = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><polyline points="22 17 13.5 8.5 8.5 13.5 2 7"/><polyline points="16 17 22 17 22 11"/></svg>);
-        const Syringe = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="m18 2 4 4"/><path d="m17 7 3-3"/><path d="M19 9 8.7 19.3a1 1 0 0 1-1.4 0l-2.6-2.6a1 1 0 0 1 0-1.4L15 5"/><path d="m9 11 4 4"/><path d="m5 19-3 3"/><path d="m14 4 6 6"/></svg>);
-        const Trash2 = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>);
-        const X = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>);
-        const ChevronDown = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>);
-        const ChevronUp = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></svg>);
-        const FileUp = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>);
-        const FileDown = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>);
-        const RefreshCcw = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9 9 0 0 0-9 9Z"/><path d="M12 12v4"/><path d="m16 16-4 4-4-4"/></svg>);
-        const AlertCircle = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>);
-        const FileText = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>);
-        const Copy = ({ className="w-5 h-5" }) => (<svg className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>);
-
-        // ==========================================
-        // STANDAR DOSIS & SATUAN VAKSIN
-        // Nilai ini menjadi fallback jika data Master/transaksi tidak lengkap.
-        // Jika Master memiliki kolom dosis/satuan, data Master diprioritaskan.
-        const VACCINE_STANDARDS = {
-            'HBO':  { dose: 1,  unit: 'vial' },
-            'BCG':  { dose: 20, unit: 'vial' },
-            'OPV':  { dose: 20, unit: 'vial' },
-            'DPT':  { dose: 10, unit: 'vial' },
-            'DPTHBHIB': { dose: 10, unit: 'vial' },
-            'PNEUMOKOKUS': { dose: 4, unit: 'vial' },
-            'PCV':  { dose: 4,  unit: 'vial' },
-            'ROTA': { dose: 1,  unit: 'tube' },
-            'ROTAVIRUS': { dose: 1, unit: 'tube' },
-            'IPV':  { dose: 5,  unit: 'vial' },
-            'MR':   { dose: 10, unit: 'vial' },
-            'TD':   { dose: 10, unit: 'vial' },
-            'DT':   { dose: 10, unit: 'vial' },
-            'HPV':  { dose: 1,  unit: 'vial' }
-        };
-
-        const normalizeVaccineKey = (name) => String(name || '')
-            .toUpperCase().replace(/[^A-Z0-9]/g, '');
-
-        const parseDoseValue = (value) => {
-            if (value === null || value === undefined) return NaN;
-            const n = parseFloat(String(value).replace(',', '.'));
-            return Number.isFinite(n) && n > 0 ? n : NaN;
-        };
-
-        const getVaccineStandard = (name) => {
-            const key = normalizeVaccineKey(name);
-            return VACCINE_STANDARDS[key] || { dose: 1, unit: 'vial' };
-        };
-
-        // Satu sumber aturan untuk semua tampilan stok/transaksi.
-        const normalizeVaccineMeta = (name, dose, unit, master = {}) => {
-            const standard = getVaccineStandard(name);
-            const masterDose = parseDoseValue(master.dosis ?? master.dose);
-            const suppliedDose = parseDoseValue(dose);
-            const finalDose = Number.isFinite(masterDose) ? masterDose
-                : Number.isFinite(suppliedDose) ? suppliedDose : standard.dose;
-            const rawUnit = master.satuan ?? master.unit ?? unit;
-            const candidateUnit = String(rawUnit || '').trim().toLowerCase();
-            // 'dosis', 'satuan', dan 'unit' bukan bentuk satuan kemasan.
-            // Jika data lama memakai istilah generik tersebut, gunakan satuan standar vaksin.
-            const genericUnits = ['dosis', 'dose', 'satuan', 'unit', '-'];
-            const finalUnit = genericUnits.includes(candidateUnit) || !candidateUnit
-                ? standard.unit : candidateUnit;
-            return { dose: finalDose, unit: finalUnit };
-        };
-
-        function App() {
-            const [activeTab, setActiveTab] = useState('stock');
-            const [toast, setToast] = useState(null);
-            const [isSyncing, setIsSyncingState] = useState(false);
-            const syncingRef = useRef(false);
-            const lastSyncRef = useRef(0);
-            const modalOpenRef = useRef(false);
-            const setIsSyncing = (v) => { syncingRef.current = v; setIsSyncingState(v); };
-            const [pendingCount, setPendingCount] = useState(() => loadOutbox().length);
-            const [isInitialLoading, setIsInitialLoading] = useState(true);
-            const fileInputRef = useRef(null);
-
-            const [vaccines, setVaccines] = useState([]);
-            const [transactions, setTransactions] = useState([]);
-
-            const [isTxModalOpen, setIsTxModalOpen] = useState(false);
-            const [isVaxModalOpen, setIsVaxModalOpen] = useState(false);
-            const [isCsvPreviewOpen, setIsCsvPreviewOpen] = useState(false);
-            const [expandedVaxId, setExpandedVaxId] = useState(null);
-            const [searchQuery, setSearchQuery] = useState('');
-            const [filterType, setFilterType] = useState('all');
-
-            const [cardVaxId, setCardVaxId] = useState('');
-            const [cardLotId, setCardLotId] = useState('');
-
-            const [vaxForm, setVaxForm] = useState({ name: '', category: 'Vaksin Wajib', minStock: 10 });
-            const [csvPreviewItems, setCsvPreviewItems] = useState([]);
-            const [txType, setTxType] = useState('masuk');
-            const [txHeader, setTxHeader] = useState({ date: new Date().toISOString().split('T')[0], sourceOrFor: '' });
-            const [txItems, setTxItems] = useState([{}]);
-
-            // State for Daily Report
-            const [reportDate, setReportDate] = useState(new Date().toISOString().split('T')[0]);
-            const [showAllHistory, setShowAllHistory] = useState(false);
-            const [historySort, setHistorySort] = useState('dateDesc');
-            const [historyPage, setHistoryPage] = useState(1);
-
-            modalOpenRef.current = isTxModalOpen || isVaxModalOpen || isCsvPreviewOpen;
-
-            const showToast = (message, type = 'error') => {
-                setToast({ message, type });
-                setTimeout(() => setToast(null), 4000);
-            };
-
-            const superFormatDate = (dateVal) => {
-    if (!dateVal) return '';
-    
-    // 1. Jika input adalah string, kita bersihkan dulu
-    if (typeof dateVal === 'string') {
-        // Jika formatnya ISO (ada huruf T), ambil 10 karakter pertama saja (YYYY-MM-DD)
-        // Contoh: "2026-09-02T00:00:00.000Z" -> "2026-09-02"
-        if (dateVal.includes('T')) {
-            return dateVal.split('T')[0];
-        }
-
-        // Jika formatnya sudah YYYY-MM-DD, langsung kembalikan
-        if (/^\d{4}-\d{2}-\d{2}$/.test(dateVal)) {
-            return dateVal;
-        }
-
-        // Jika formatnya DD/MM/YYYY atau DD-MM-YYYY
-        const parts = dateVal.split(/[\/\-]/);
-        if (parts.length === 3 && parts[0].length <= 2) {
-            const day = parts[0].padStart(2, '0');
-            const month = parts[1].padStart(2, '0');
-            const year = parts[2].length === 4 ? parts[2] : '20' + parts[2];
-            return `${year}-${month}-${day}`;
-        }
-    }
-    
-    // 2. Jika input benar-benar berupa objek Date (jarang terjadi dari JSON)
-    try {
-        const d = new Date(dateVal);
-        if (isNaN(d.getTime())) return dateVal;
-        
-        const year = d.getFullYear();
-        const month = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        return `${year}-${month}-${day}`;
-    } catch (e) { 
-        return dateVal; 
-    }
-};
-
-            // Pada tanggal dan ID vaksin yang sama, penerimaan dicatat sebelum pengeluaran.
-            // Ini menjaga saldo kartu stok dan teks laporan mengikuti alur transaksi yang benar.
-            const sortTransactions = (a, b) => {
-                const dateCompare = String(a.date || '').localeCompare(String(b.date || ''));
-                if (dateCompare !== 0) return dateCompare;
-
-                const vaccineCompare = String(a.vaccineId || a.vaccineName || '')
-                    .localeCompare(String(b.vaccineId || b.vaccineName || ''), 'id', { sensitivity: 'base' });
-                if (vaccineCompare !== 0) return vaccineCompare;
-
-                const typeCompare = (a.type === 'masuk' ? 0 : 1) - (b.type === 'masuk' ? 0 : 1);
-                if (typeCompare !== 0) return typeCompare;
-
-                return String(a.id || '').localeCompare(String(b.id || ''));
-            };
-
-
-            // ==========================================
-            // SYNC ENGINE
-            // ==========================================
-            const flushOutbox = async () => {
-                const queue = loadOutbox();
-                if (queue.length === 0) return true;
-                const remaining = [];
-                for (let i = 0; i < queue.length; i++) {
-                    const r = await postToCloud(queue[i]);
-                    if (!r.ok) { remaining.push(...queue.slice(i)); break; }  // berhenti di yang gagal agar urutan terjaga
-                }
-                saveOutbox(remaining);
-                setPendingCount(remaining.length);
-                return remaining.length === 0;
-            };
-
-            const syncFromCloud = async (silent = false) => {
-                setIsSyncing(true);
-                try {
-                    await flushOutbox();
-                    const resMaster = await fetch(`${GAS_URL}?sheet=Master`);
-                    const dataMaster = await resMaster.json();
-                    const masterFormatted = dataMaster.map(item => ({
-                        id: item.idvaksin || item.namavaksin.toLowerCase().replace(/\s+/g, ''), 
-                        name: item.namavaksin, category: item.kategori, minStock: Number(item.batasminimum)
-                    }));
-
-                    const resMasuk = await fetch(`${GAS_URL}?sheet=Masuk`);
-                    const dataMasuk = await resMasuk.json();
-                    const masukFormatted = dataMasuk.map(item => ({
-                        id: item.idtransaksi || createStableId('TX-M', item), 
-                        vaccineId: item.namavaksin.toLowerCase().replace(/\s+/g, ''), vaccineName: item.namavaksin, type: 'masuk',
-                        date: superFormatDate(item.tanggal), sourceOrFor: item.sumber,
-                        lotId: item.idmasuk || item.lotid || `lot-${item.namavaksin.toLowerCase().replace(/\s+/g, '')}`, 
-                        producer: item.merk || item.producer || '-', batchNo: item.nobatch || item.batchno || '-',
-                        expireDate: superFormatDate(item.kadaluarsa),
-                        ...normalizeVaccineMeta(item.namavaksin, item.dosis, item.satuan),
-                        qty: Number(item.jumlah), notes: ''
-                    }));
-
-                    const resKeluar = await fetch(`${GAS_URL}?sheet=Keluar`);
-                    const dataKeluar = await resKeluar.json();
-                    const keluarFormatted = dataKeluar.map(item => ({
-                        id: item.idtransaksi || createStableId('TX-K', item),
-                        vaccineId: item.namavaksin.toLowerCase().replace(/\s+/g, ''), 
-                        vaccineName: item.namavaksin, type: 'keluar',
-                        date: superFormatDate(item.tanggal), sourceOrFor: item.peruntukan,
-                        lotId: item.lotid || item.idmasuk || '-', 
-                        producer: item.merk || item.producer || '-', batchNo: item.nobatch || item.batchno || '-',
-                        expireDate: superFormatDate(item.kadaluarsa),
-                        ...normalizeVaccineMeta(item.namavaksin, item.dosis, item.satuan),
-                        qty: Number(item.jumlah), notes: ''
-                    }));
-
-                    const allTxs = [...masukFormatted, ...keluarFormatted];
-
-                    // Data yang belum berhasil terkirim tetap ditampilkan (tidak hilang saat data lokal diganti)
-                    loadOutbox().forEach(p => {
-                        if (p.action === 'addMaster') {
-                            if (!masterFormatted.some(m => m.id === p.id)) masterFormatted.push({ id: p.id, name: p.name, category: p.category, minStock: Number(p.minStock) });
-                        } else if ((p.type === 'masuk' || p.type === 'keluar') && !allTxs.some(t => t.id === p.id)) {
-                            allTxs.push(p);
-                        }
-                    });
-
-                    // Semua data cloud berhasil diambil -> baru hapus data lama di penyimpanan internal & ganti dengan data baru
-                    await replaceLocal("master", masterFormatted);
-                    await replaceLocal("transactions", allTxs);
-                    setVaccines(masterFormatted);
-                    setTransactions(allTxs);
-
-                    lastSyncRef.current = Date.now();
-                    if (!silent) showToast('Data sinkron dengan Cloud!', 'success');
-                    setIsSyncing(false);
-                    return true;
-                } catch (e) {
-                    // Gagal (offline/error): data lokal TIDAK disentuh
-                    if (!silent) showToast('Gagal sinkronisasi Cloud', 'error');
-                }
-                setIsSyncing(false);
-                return false;
-            };
-
-            // Kirim ke cloud. Jika gagal, data masuk antrean & dicoba lagi otomatis. Return hasil dari server.
-            const syncToCloud = async (payload) => {
-                const result = await postToCloud(payload);
-                if (!result.ok) {
-                    saveOutbox([...loadOutbox(), payload]);
-                    setPendingCount(loadOutbox().length);
-                }
-                return result;
-            };
-
-            useEffect(() => {
-                const loadInitialData = async () => {
-                    // Saat aplikasi dibuka: selalu ambil dari database (cloud) lebih dulu
-                    const ok = await syncFromCloud(true);
-                    if (!ok) {
-                        // Tidak bisa terhubung ke cloud -> pakai data tersimpan (offline) dan beri peringatan
-                        const localMaster = await getFromLocal("master");
-                        const localTxs = await getFromLocal("transactions");
-                        setVaccines(localMaster || []);
-                        setTransactions(localTxs || []);
-                        showToast('Tidak bisa terhubung ke Cloud. Menampilkan data offline terakhir.', 'error');
-                    }
-                    setIsInitialLoading(false);
-                };
-                loadInitialData();
-            }, []);
-
-            // Sinkron otomatis: saat aplikasi kembali dibuka/aktif, saat internet kembali, dan tiap 2 menit
-            useEffect(() => {
-                const autoSync = () => {
-                    if (document.visibilityState !== 'visible') return;
-                    if (syncingRef.current || modalOpenRef.current) return;
-                    if (Date.now() - lastSyncRef.current < 15000) return;
-                    syncFromCloud(true);
-                };
-                document.addEventListener('visibilitychange', autoSync);
-                window.addEventListener('online', autoSync);
-                const timer = setInterval(autoSync, 120000);
-                return () => {
-                    document.removeEventListener('visibilitychange', autoSync);
-                    window.removeEventListener('online', autoSync);
-                    clearInterval(timer);
-                };
-            }, []);
-
-            // ==========================================
-            // STOCK CALCULATION
-            // ==========================================
-            const getCalculatedStock = () => {
-                const today = new Date();
-                return vaccines.map((vax) => {
-                    const vaxTxs = transactions.filter(t => t.vaccineId === vax.id || t.vaccineName === vax.name);
-                    const lotMap = {};
-                    
-                    vaxTxs.forEach((tx) => {
-                        const key = tx.lotId;
-                        if (!key || key === '-') return;
-                        if (!lotMap[key]) {
-                            lotMap[key] = { 
-                                lotId: key, batchNo: tx.batchNo, expireDate: tx.expireDate, producer: tx.producer, 
-                                unitName: normalizeVaccineMeta(vax.name, tx.dose, tx.unit, vax).unit,
-                                dosePerUnit: normalizeVaccineMeta(vax.name, tx.dose, tx.unit, vax).dose,
-                                masuk: 0, keluar: 0, currentUnits: 0, currentDoses: 0 
-                            };
-                        }
-                        if (tx.type === 'masuk') lotMap[key].masuk += Number(tx.qty);
-                        else lotMap[key].keluar += Number(tx.qty);
-                        
-                        lotMap[key].currentUnits = lotMap[key].masuk - lotMap[key].keluar;
-                        lotMap[key].currentDoses = lotMap[key].currentUnits * lotMap[key].dosePerUnit;
-                    });
-
-                    const lots = Object.values(lotMap)
-                        .filter(l => l.masuk > 0)
-                        .sort((a, b) => new Date(a.expireDate) - new Date(b.expireDate));
-
-                    const totalUnits = lots.reduce((sum, l) => sum + l.currentUnits, 0);
-                    const totalDoses = lots.reduce((sum, l) => sum + l.currentDoses, 0);
-                    
-                    return { 
-                        ...vax, 
-                        lots, 
-                        totalUnits, 
-                        totalDoses, 
-                        isLowStock: totalDoses <= vax.minStock, 
-                        nearExpLots: lots.filter(l => l.currentUnits > 0 && Math.ceil((new Date(l.expireDate) - today) / 86400000) <= 30)
-                    };
-                });
-            };
-
-            const calculatedStock = getCalculatedStock();
-
-            // ==========================================
-            // KARTU STOK LOGIC
-            // ==========================================
-            const getStockCardData = () => {
-                if (!cardLotId) return null;
-                const vaxInfo = calculatedStock.find(v => v.lots.some(l => l.lotId === cardLotId));
-                if (!vaxInfo) return null;
-                const lotInfo = vaxInfo.lots.find(l => l.lotId === cardLotId);
-                
-                const rawTxs = transactions.filter(t => t.lotId === cardLotId);
-                const uniqueTxs = Array.from(new Map(rawTxs.map(item => [item.id, item])).values());
-                const sortedTxs = uniqueTxs.sort(sortTransactions);
-
-                const firstReceipt = sortedTxs.find(t => t.type === 'masuk')?.date || '-';
-
-                let runningBalance = 0;
-                const cardRows = sortedTxs.map(tx => {
-                    const qty = Number(tx.qty);
-                    if (tx.type === 'masuk') runningBalance += qty;
-                    else runningBalance -= qty;
-
-                    return {
-                        date: tx.date,
-                        in: tx.type === 'masuk' ? qty : 0,
-                        out: tx.type === 'keluar' ? qty : 0,
-                        sourceOrFor: tx.sourceOrFor,
-                        balance: runningBalance
-                    };
-                });
-
-                return {
-                    identity: {
-                        name: vaxInfo.name, lotId: lotInfo.lotId, batch: lotInfo.batchNo,
-                        exp: lotInfo.expireDate, prod: lotInfo.producer, unit: lotInfo.unitName, 
-                        dose: lotInfo.dosePerUnit, receiptDate: firstReceipt
-                    },
-                    rows: cardRows
-                };
-            };
-
-            const stockCard = getStockCardData();
-
-            // ==========================================
-            // NEW FEATURES: EXPORTS
-            // ==========================================
-            
-            // 1. Download Stock Card CSV
-            const downloadStockCardCSV = () => {
-                if (!stockCard) return;
-                
-                let csvContent = "data:text/csv;charset=utf-8,";
-                csvContent += `KARTU STOK VAKSIN\r\n`;
-                csvContent += `Nama Vaksin,${stockCard.identity.name}\r\n`;
-                csvContent += `Lot ID,${stockCard.identity.lotId}\r\n`;
-                csvContent += `Batch,${stockCard.identity.batch}\r\n`;
-                csvContent += `Kadaluarsa,${stockCard.identity.exp}\r\n`;
-                csvContent += `Produsen,${stockCard.identity.prod}\r\n`;
-                csvContent += `Satuan,${stockCard.identity.dose} / ${stockCard.identity.unit}\r\n\r\n`;
-                csvContent += `Tanggal,Masuk,Keluar,Keterangan,Saldo\r\n`;
-
-                stockCard.rows.forEach(row => {
-                    csvContent += `${row.date},${row.in},${row.out},"${row.sourceOrFor}",${row.balance}\r\n`;
-                });
-
-                const encodedUri = encodeURI(csvContent);
-                const link = document.createElement("a");
-                link.setAttribute("href", encodedUri);
-                link.setAttribute("download", `KartuStok_${stockCard.identity.name}_${stockCard.identity.lotId}.csv`);
-                document.body.appendChild(link);
-                link.click();
-                document.body.removeChild(link);
-                showToast('CSV Berhasil diunduh!', 'success');
-            };
-
-            // 2. Copy Daily Report to WA/Telegram
-            const copyDailyReport = async () => {
-                const date = reportDate;
-                const filteredTxs = transactions
-                    .filter(t => t.date === date)
-                    .sort(sortTransactions);
-                
-                if (filteredTxs.length === 0) {
-                    showToast('Tidak ada transaksi pada tanggal ini');
-                    return;
-                }
-
-                // Kelompokkan seperti formulir input: jenis transaksi dan Sumber/Tujuan yang sama.
-                const reportGroups = [];
-                // Hitung saldo per Lot ID setelah setiap transaksi. Pengurutan memakai
-                // aturan masuk lebih dahulu daripada keluar pada tanggal/ID vaksin yang sama.
-                const balanceByTransactionId = new Map();
-                const runningBalances = {};
-                transactions
-                    .filter(tx => String(tx.date || '') <= date)
-                    .slice()
-                    .sort(sortTransactions)
-                    .forEach(tx => {
-                        const lotId = tx.lotId || '-';
-                        const qty = Number(tx.qty) || 0;
-                        runningBalances[lotId] = (runningBalances[lotId] || 0)
-                            + (tx.type === 'masuk' ? qty : -qty);
-                        balanceByTransactionId.set(tx.id, runningBalances[lotId]);
-                    });
-
-                filteredTxs.forEach(tx => {
-                    const key = `${tx.type}|${tx.sourceOrFor || '-'}`;
-                    let group = reportGroups.find(item => item.key === key);
-                    if (!group) {
-                        group = { key, type: tx.type, sourceOrFor: tx.sourceOrFor || '-', items: [] };
-                        reportGroups.push(group);
-                    }
-                    group.items.push(tx);
-                });
-                reportGroups.sort((a, b) => (a.type === 'masuk' ? 0 : 1) - (b.type === 'masuk' ? 0 : 1));
-
-                let reportText = '';
-                reportGroups.forEach((group, groupIndex) => {
-                    const isMasuk = group.type === 'masuk';
-                    reportText += `*${isMasuk ? 'VAKSIN MASUK' : 'VAKSIN KELUAR'}*\n`;
-                    reportText += `*Tanggal : ${date}*\n`;
-                    reportText += `*${isMasuk ? 'Sumber' : 'Tujuan'} : ${group.sourceOrFor}*\n`;
-                    reportText += `Rincian Vaksin :\n`;
-
-                    group.items.forEach((tx, index) => {
-                        const meta = normalizeVaccineMeta(tx.vaccineName, tx.dose, tx.unit);
-                        const balance = balanceByTransactionId.get(tx.id) ?? 0;
-                        reportText += `*${index + 1}. ${tx.vaccineName} - ${tx.qty} ${meta.unit}*\n`;
-                        reportText += `   (${tx.batchNo || '-'} / ${tx.expireDate || '-'})\n`;
-                        reportText += `   Sisa Stok : ${balance} ${meta.unit}\n`;
-                        if (index < group.items.length - 1) reportText += '\n';
-                    });
-
-                    if (groupIndex < reportGroups.length - 1) reportText += '\n';
-                });
-
-                try {
-                    await navigator.clipboard.writeText(reportText);
-                    showToast('Laporan berhasil disalin!', 'success');
-                } catch (err) {
-                    showToast('Gagal menyalin teks');
-                }
-            };
-
-            // ==========================================
-            // EXISTING LOGICS (Lest maintain the others)
-            // ==========================================
-            const getExpiredList = () => {
-                const today = new Date();
-                const allExp = [];
-                calculatedStock.forEach(vax => {
-                    vax.lots.forEach(lot => {
-                        const diff = Math.ceil((new Date(lot.expireDate) - today) / 86400000);
-                        if (diff <= 30 && lot.currentUnits > 0) {
-                            allExp.push({ ...lot, vaxName: vax.name, daysLeft: diff });
-                        }
-                    });
-                });
-                return allExp.sort((a, b) => new Date(a.expireDate) - new Date(b.expireDate));
-            };
-
-            const expiredLots = getExpiredList();
-
-            const generateSmartLotId = (vaccine, batchNo, date, currentSessionIds) => {
-                const vaxId = vaccine.name.toLowerCase().replace(/\s+/g, '').replace(/vaksin/g, '').trim();
-                const existingLot = transactions.find(t => (t.vaccineId === vaxId || t.vaccineName === vaccine.name) && t.batchNo === batchNo && t.type === 'masuk');
-                if (existingLot) return existingLot.lotId;
-                const usedIdsForThisVax = [...transactions.filter(t => t.type === 'masuk' && t.lotId && t.lotId.startsWith(vaxId)).map(t => t.lotId), ...currentSessionIds.filter(id => id.startsWith(vaxId))];
-                let maxNumber = 0;
-                usedIdsForThisVax.forEach(id => {
-                    const match = id.match(/\d+$/);
-                    if (match) {
-                        const num = parseInt(match[0], 10);
-                        if (num > maxNumber) maxNumber = num;
-                    }
-                });
-                return `${vaxId}${maxNumber + 1}`;
-            };
-
-            const downloadTemplate = () => {
-                const headers = "Tanggal Masuk,Sumber,Nama Vaksin,Merk,No Batch,Kadaluarsa(YYYY-MM-DD),Dosis,Satuan,Jumlah\n";
-                const example = "2023-10-27,Dinkes Kota,BCG,Bio Farma,BCG2026A,2026-12-31,20,Vial,5\n";
-                const blob = new Blob([headers + example], { type: 'text/csv;charset=utf-8;' });
-                const link = document.createElement("a");
-                const url = URL.createObjectURL(blob);
-                link.setAttribute("href", url);
-                link.setAttribute("download", "Template_Vaksin_Masuk.csv");
-                link.style.visibility = 'hidden';
-                document.body.appendChild(link);
-                link.click();
-                document.body.removeChild(link);
-            };
-
-            const handleFileUpload = (e) => {
-                const file = e.target.files[0];
-                if (!file) return;
-                const reader = new FileReader();
-                reader.onload = (event) => {
-                    const text = event.target.result;
-                    const lines = text.split('\n').filter(line => line.trim() !== '');
-                    const dataRows = lines.slice(1);
-                    const previewItems = [];
-                    dataRows.forEach((line, i) => {
-                        const row = line.split(',');
-                        if (row.length >= 9) {
-                            previewItems.push({
-                                tempId: i, date: superFormatDate(row[0].trim()), source: row[1].trim(), vaxName: row[2].trim(),
-                                producer: row[3].trim(), batchNo: row[4].trim(), expireDate: superFormatDate(row[5].trim()),
-                                dose: row[6].trim(), unit: row[7].trim(), qty: row[8].trim()
-                            });
-                        }
-                    });
-                    if (previewItems.length === 0) showToast('Tidak ada data valid dalam file CSV', 'error');
-                    else { setCsvPreviewItems(previewItems); setIsCsvPreviewOpen(true); }
-                };
-                reader.readAsText(file);
-            };
-
-            const confirmCsvImport = async () => {
-                setIsSyncing(true);
-                const newTxs = [];
-                const currentSessionIds = [];
-                let errorCount = 0;
-                let failedCount = 0;
-                for (let item of csvPreviewItems) {
-                    const vax = vaccines.find(v => v.name.toLowerCase() === item.vaxName.toLowerCase());
-                    if (!vax) { errorCount++; continue; }
-                    const lotId = generateSmartLotId(vax, item.batchNo, item.date, currentSessionIds);
-                    currentSessionIds.push(lotId);
-                    const csvMeta = normalizeVaccineMeta(vax.name, item.dose, item.unit, vax);
-                    const transactionData = {
-                        id: `TX-CSV-${Date.now()}-${item.tempId}`, vaccineId: vax.id, vaccineName: vax.name, type: 'masuk',
-                        date: item.date, sourceOrFor: item.source, lotId: lotId,
-                        producer: item.producer, batchNo: item.batchNo, expireDate: item.expireDate,
-                        dose: csvMeta.dose, unit: csvMeta.unit, qty: Number(item.qty), notes: 'Imported via CSV'
-                    };
-                    const r = await syncToCloud(transactionData);
-                    if (!r.ok) failedCount++;
-                    else if (r.lotId && r.lotId !== transactionData.lotId) transactionData.lotId = r.lotId;
-                    newTxs.push(transactionData);
-                }
-                if (newTxs.length > 0) {
-                    await saveToLocal("transactions", newTxs);
-                    setTransactions(mergeUnique(transactions, newTxs));
-                }
-                setIsCsvPreviewOpen(false);
-                setIsSyncing(false);
-                if (errorCount > 0) showToast(`${errorCount} vaksin tidak ditemukan di Master`, 'error');
-                if (failedCount > 0) showToast(`${failedCount} data tersimpan di perangkat tapi belum terkirim ke Cloud. Akan dicoba lagi otomatis.`, 'error');
-                else showToast(`Berhasil mengimpor ${newTxs.length} data!`, 'success');
-            };
-
-            const handleAddVaccine = async (e) => {
-                e.preventDefault();
-                if (!vaxForm.name) return;
-                const vaxId = vaxForm.name.toLowerCase().replace(/\s+/g, '');
-                const newVax = { id: vaxId, name: vaxForm.name, category: vaxForm.category, minStock: Number(vaxForm.minStock) };
-                const rv = await syncToCloud({ action: 'addMaster', ...newVax });
-                await saveToLocal("master", newVax);
-                setVaccines(mergeUnique(vaccines, [newVax]));
-                setIsVaxModalOpen(false);
-                setVaxForm({ name: '', category: 'Vaksin Wajib', minStock: 10 });
-                if (rv.ok) showToast('Jenis vaksin disimpan!', 'success');
-                else showToast('Tersimpan di perangkat, belum terkirim ke Cloud. Akan dicoba lagi otomatis.', 'error');
-            };
-
-            const handleSaveTransactions = async (e) => {
-                e.preventDefault();
-                if (!txHeader.date || !txHeader.sourceOrFor) {
-                    showToast('Tanggal dan Sumber/Peruntukan harus diisi!');
-                    return;
-                }
-                setIsSyncing(true);
-                const newTxs = [];
-                const currentSessionIds = [];
-                let failedCount = 0;
-                for (let item of txItems) {
-                    if (!item.vaccineId || !item.qty) continue;
-                    const vax = vaccines.find(v => v.id === item.vaccineId);
-                    let lotId, producer = '-', batchNo = '-', expireDate = '-', txId;
-
-                    if (txType === 'masuk') {
-                        lotId = generateSmartLotId(vax, item.batchNo, txHeader.date, currentSessionIds);
-                        currentSessionIds.push(lotId);
-                        txId = `TX-M-${Date.now()}-${Math.floor(Math.random()*1000)}`;
-                        producer = item.producer || '-'; batchNo = item.batchNo || '-'; expireDate = item.expireDate || '-';
-                    } else {
-                        lotId = item.lotId;
-                        txId = `TX-K-${Date.now()}-${Math.floor(Math.random() * 100000)}`;  // unik, tidak bisa bentrok antar pengguna
-                        const sourceTx = transactions.find(t => t.lotId === lotId && t.type === 'masuk');
-                        if (sourceTx) { producer = sourceTx.producer; batchNo = sourceTx.batchNo; expireDate = sourceTx.expireDate; }
-                    }
-                    const sourceLot = txType === 'keluar' ? transactions.find(t => t.lotId === lotId && t.type === 'masuk') : null;
-                    const metaSource = sourceLot || vax || {};
-                    const meta = normalizeVaccineMeta(vax ? vax.name : item.vaccineId, metaSource.dose || item.dose, metaSource.unit || item.unit, vax || {});
-                    const transactionData = {
-                        id: txId,
-                        vaccineId: item.vaccineId, vaccineName: vax ? vax.name : 'Unknown',
-                        type: txType, date: txHeader.date, sourceOrFor: txHeader.sourceOrFor,
-                        lotId: lotId, producer: producer, batchNo: batchNo, expireDate: expireDate,
-                        dose: meta.dose, unit: meta.unit, qty: Number(item.qty), notes: item.notes || ''
-                    };
-                    newTxs.push(transactionData);
-                    const r = await syncToCloud(transactionData);
-                    if (!r.ok) failedCount++;
-                    else if (r.lotId && r.lotId !== transactionData.lotId) transactionData.lotId = r.lotId;  // lot ID final dari server
-                }
-                if (newTxs.length === 0) { setIsSyncing(false); showToast('Mohon isi minimal satu jenis vaksin!'); return; }
-                await saveToLocal("transactions", newTxs);
-                setTransactions(mergeUnique(transactions, newTxs));
-                setIsTxModalOpen(false);
-                setTxItems([{}]);
-                setTxHeader({ date: new Date().toISOString().split('T')[0], sourceOrFor: '' });
-                setIsSyncing(false);
-                if (failedCount > 0) showToast(`${failedCount} data tersimpan di perangkat tapi belum terkirim ke Cloud. Akan dicoba lagi otomatis.`, 'error');
-                else showToast('Berhasil disimpan & Sync Cloud!', 'success');
-            };
-
-            // Urutan vaksin khusus pada halaman Stok
-            const vaccineOrder = ['HBO', 'BCG', 'OPV', 'DPT', 'PCV', 'ROTA', 'IPV', 'MR', 'TD', 'DT', 'HPV'];
-
-            const getVaccineOrderIndex = (name) => {
-                const normalized = String(name || '').trim().toUpperCase();
-                const index = vaccineOrder.indexOf(normalized);
-                return index === -1 ? vaccineOrder.length : index;
-            };
-
-            const filteredStock = calculatedStock
-                .filter(v => 
-                    v.name.toLowerCase().includes(searchQuery.toLowerCase()) && 
-                    (filterType === 'all' || v.category === filterType)
-                )
-                .sort((a, b) => {
-                    const orderA = getVaccineOrderIndex(a.name);
-                    const orderB = getVaccineOrderIndex(b.name);
-
-                    if (orderA !== orderB) return orderA - orderB;
-
-                    // Vaksin di luar daftar utama tetap tampil, diurutkan alfabetis.
-                    return String(a.name || '').localeCompare(
-                        String(b.name || ''),
-                        'id',
-                        { sensitivity: 'base' }
-                    );
-                });
-
-            const historyPerPage = 20;
-            const filteredHistory = transactions
-                .filter(tx => showAllHistory || tx.date === reportDate)
-                .slice()
-                .sort((a, b) => {
-                    if (historySort === 'name') {
-                        const result = String(a.vaccineName || '').localeCompare(String(b.vaccineName || ''), 'id', { sensitivity: 'base' });
-                        return result || sortTransactions(a, b);
-                    }
-                    if (historySort === 'id') {
-                        const result = String(a.vaccineId || a.lotId || '').localeCompare(String(b.vaccineId || b.lotId || ''), 'id', { sensitivity: 'base' });
-                        return result || sortTransactions(a, b);
-                    }
-                    if (historySort === 'dateAsc') return sortTransactions(a, b);
-                    const dateCompare = String(b.date || '').localeCompare(String(a.date || ''));
-                    return dateCompare || sortTransactions(a, b);
-                });
-            const historyTotalPages = Math.max(1, Math.ceil(filteredHistory.length / historyPerPage));
-            const safeHistoryPage = Math.min(historyPage, historyTotalPages);
-            const paginatedHistory = filteredHistory.slice(
-                (safeHistoryPage - 1) * historyPerPage,
-                safeHistoryPage * historyPerPage
-            );
-
-            return (
-                <div className="min-h-screen bg-slate-50 text-slate-800 pb-24 md:pb-8">
-                    <header className="bg-emerald-600 text-white shadow-md sticky top-0 z-30">
-                        <div className="max-w-6xl mx-auto px-4 py-3 flex justify-between items-center">
-                            <div className="flex items-center space-x-3">
-                                <div className="bg-white/20 p-2 rounded-xl"><Syringe className="w-6 h-6 text-white" /></div>
-                                <div className="flex items-center space-x-3">
-                                    <div>
-                                        <h1 className="font-bold text-lg leading-tight">VaxTrack Cloud</h1>
-                                        <p className="text-xs text-emerald-100">Professional Reporting Mode</p>
-                                    </div>
-                                    <button onClick={() => syncFromCloud()} disabled={isSyncing} className="p-2 bg-white/10 hover:bg-white/20 rounded-full transition" title="Sync Now">
-                                        <RefreshCcw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                                    </button>
-                                    {pendingCount > 0 && (
-                                        <button onClick={() => syncFromCloud()} disabled={isSyncing} className="text-[10px] bg-amber-400 text-amber-900 font-bold px-2 py-1 rounded-full" title="Ketuk untuk kirim ulang">
-                                            {pendingCount} belum terkirim
-                                        </button>
-                                    )}
-                                </div>
-                            </div>
-                            <button onClick={() => setIsTxModalOpen(true)} className="hidden sm:flex items-center space-x-2 bg-white text-emerald-700 hover:bg-emerald-50 px-4 py-2 rounded-xl font-medium text-sm shadow transition">
-                                <PlusCircle className="w-4 h-4" />
-                                <span>Catat Mutasi</span>
-                            </button>
-                        </div>
-                    </header>
-
-                    {isInitialLoading && (
-                        <div className="fixed inset-0 z-[60] bg-white/90 flex flex-col items-center justify-center">
-                            <RefreshCcw className="w-8 h-8 text-emerald-600 animate-spin" />
-                            <p className="mt-3 text-sm font-semibold text-slate-600">Mengambil data stok dari database...</p>
-                        </div>
-                    )}
-
-                    {toast && <div className={`fixed top-16 right-4 z-50 p-4 rounded-xl shadow-xl text-white text-xs font-semibold ${toast.type === 'error' ? 'bg-rose-600' : 'bg-emerald-600'}`}>{toast.message}</div>}
-
-                    <main className="max-w-6xl mx-auto px-4 pt-4">
-                        <div className="hidden md:flex space-x-2 mb-6 border-b border-slate-200 pb-2">
-                            {['stock', 'transactions', 'card', 'expired'].map(tab => (
-                                <button key={tab} onClick={() => setActiveTab(tab)} className={`flex items-center space-x-2 px-4 py-2 rounded-lg font-medium text-sm transition ${activeTab === tab ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
-                                    {tab === 'stock' && <Package className="w-4 h-4" />}
-                                    {tab === 'transactions' && <ArrowLeftRight className="w-4 h-4" />}
-                                    {tab === 'card' && <FileText className="w-4 h-4" />}
-                                    {tab === 'expired' && <AlertCircle className="w-4 h-4" />}
-                                    <span className="capitalize">{tab === 'card' ? 'Kartu Stok' : tab === 'expired' ? 'Lot Kadaluarsa' : tab}</span>
-                                </button>
-                            ))}
-                        </div>
-
-                        {activeTab === 'stock' && (
-                            <div className="space-y-4">
-                                <div className="flex flex-col sm:flex-row gap-2 justify-between items-center bg-white p-3 rounded-2xl shadow-sm border border-slate-100">
-                                    <div className="relative w-full sm:w-72">
-                                        <Search className="w-4 h-4 absolute left-3 top-3 text-slate-400" />
-                                        <input type="text" placeholder="Cari vaksin..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500" />
-                                    </div>
-                                    <div className="flex gap-2 w-full sm:w-auto">
-                                        <select value={filterType} onChange={(e) => setFilterType(e.target.value)} className="bg-slate-50 border border-slate-200 text-slate-700 text-xs rounded-xl px-3 py-2">
-                                            <option value="all">Semua Kategori</option>
-                                            <option value="Vaksin Wajib">Vaksin Wajib</option>
-                                            <option value="Vaksin Pilihan">Vaksin Pilihan</option>
-                                        </select>
-                                        <button onClick={() => setIsVaxModalOpen(true)} className="bg-emerald-600 text-white text-xs font-semibold px-4 py-2 rounded-xl flex items-center space-x-1">
-                                            <PlusCircle className="w-3.5 h-3.5" />
-                                            <span>Tambah Jenis</span>
-                                        </button>
-                                    </div>
-                                </div>
-                                <div className="space-y-3">
-                                    {filteredStock.map(vax => (
-                                        <div key={vax.id} className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
-                                            <div onClick={() => setExpandedVaxId(expandedVaxId === vax.id ? null : vax.id)} className="p-4 flex justify-between items-center cursor-pointer hover:bg-slate-50">
-                                                <div className="flex items-center space-x-3">
-                                                    <div className="bg-emerald-50 text-emerald-700 p-2 rounded-xl"><Package className="w-5 h-5" /></div>
-                                                    <div>
-                                                        <h3 className="font-bold text-sm">{vax.name}</h3>
-                                                        <p className="text-xs text-slate-400">{vax.category}</p>
-                                                    </div>
-                                                </div>
-                                                <div className="flex items-center space-x-4">
-                                                    <div className="text-right">
-                                                        <span className="text-xs text-slate-400 ml-1">Stok</span>
-                                                        <div className="text-lg font-black text-slate-700">{vax.totalUnits} {vax.lots[0]?.unitName || getVaccineStandard(vax.name).unit}</div>
-                                                        <div className={`text-sm font-black ${vax.isLowStock ? 'text-amber-600' : 'text-emerald-700'}`}>{vax.totalDoses} dosis</div>
-                                                    </div>
-                                                    {expandedVaxId === vax.id ? <ChevronUp className="w-5 h-5 text-slate-400" /> : <ChevronDown className="w-5 h-5 text-slate-400" />}
-                                                </div>
-                                            </div>
-                                            {expandedVaxId === vax.id && (
-                                                <div className="bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
-                                                    {vax.lots.map(lot => (
-                                                        <div key={lot.lotId} className={`p-3 rounded-xl bg-white border text-xs ${new Date(lot.expireDate) <= new Date(Date.now() + 30*86400000) ? 'border-rose-300 bg-rose-50' : 'border-slate-200'}`}>
-                                                            <div className="flex justify-between mb-1"><span className="font-mono font-bold text-emerald-700">{lot.lotId}</span><span className="text-rose-600 font-bold">{lot.expireDate}</span></div>
-                                                            <p className="text-slate-500">Batch: {lot.batchNo}</p>
-                                                            <p className="text-slate-500">Produsen: {lot.producer}</p>
-                                                            <div className="mt-2 pt-2 border-t flex justify-between items-end font-black">
-                                                                <span className="text-slate-400 text-[10px] uppercase">Sisa:</span>
-                                                                <div className="text-right">
-                                                                    <div className="text-sm text-slate-700">{lot.currentUnits} {lot.unitName}</div>
-                                                                    <div className="text-[10px] text-emerald-700">{lot.currentDoses} dosis</div>
-                                                                </div>
-                                                            </div>
-                                                        </div>
-                                                    ))}
-                                                </div>
-                                            )}
-                                        </div>
-                                    ))}
-                                </div>
-                            </div>
-                        )}
-
-                        {activeTab === 'transactions' && (
-                            <div className="space-y-4">
-                                {/* EXPORT SECTION */}
-                                <div className="bg-emerald-50 p-4 rounded-2xl border border-emerald-100 shadow-sm space-y-3">
-                                    <div className="flex items-center space-x-2 text-emerald-700 font-bold text-sm">
-                                        <Copy className="w-4 h-4" />
-                                        <span>Salin Laporan Harian (WA/Telegram)</span>
-                                    </div>
-                                    <div className="flex flex-col sm:flex-row gap-2">
-                                        <input 
-                                            type="date" 
-                                            value={reportDate} 
-                                            onChange={(e) => { setReportDate(e.target.value); setHistoryPage(1); }} 
-                                            className="p-2 bg-white border border-emerald-200 rounded-xl text-xs focus:ring-2 focus:ring-emerald-500 outline-none" 
-                                        />
-                                        <button 
-                                            onClick={copyDailyReport} 
-                                            className="bg-emerald-600 text-white text-xs font-bold px-4 py-2 rounded-xl hover:bg-emerald-700 transition flex items-center justify-center space-x-2 shadow-sm"
-                                        >
-                                            <Copy className="w-3.5 h-3.5" />
-                                            <span>Salin Teks Laporan</span>
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center bg-white p-3 rounded-2xl shadow-sm border border-slate-100 gap-3">
-                                    <h2 className="font-bold">Riwayat Mutasi</h2>
-                                    <div className="flex gap-2 w-full sm:w-auto">
-                                        <button onClick={downloadTemplate} className="flex-1 sm:flex-none bg-slate-100 text-slate-600 text-xs font-semibold px-3 py-2 rounded-xl hover:bg-slate-200 transition flex items-center justify-center space-x-1">
-                                            <FileDown className="w-3.5 h-3.5" />
-                                            <span>Template CSV</span>
-                                        </button>
-                                        <button onClick={() => fileInputRef.current.click()} className={`flex-1 sm:flex-none ${isSyncing ? 'bg-slate-300' : 'bg-amber-500'} text-white text-xs font-semibold px-3 py-2 rounded-xl hover:bg-amber-600 transition flex items-center justify-center space-x-1`}>
-                                            <FileUp className="w-3.5 h-3.5" />
-                                            <span>Upload CSV</span>
-                                        </button>
-                                        <button onClick={() => setIsTxModalOpen(true)} className="flex-1 sm:flex-none bg-emerald-600 text-white text-xs font-semibold px-3 py-2 rounded-xl hover:bg-emerald-700 transition flex items-center justify-center space-x-1">
-                                            <PlusCircle className="w-3.5 h-3.5" />
-                                            <span>Tambah</span>
-                                        </button>
-                                    </div>
-                                </div>
-                                <div className="bg-white p-3 rounded-2xl shadow-sm border border-slate-100 flex flex-col sm:flex-row gap-3 sm:items-center sm:justify-between text-xs">
-                                    <div className="flex flex-wrap items-center gap-3">
-                                        <span className="font-semibold text-slate-600">Filter tanggal: {reportDate}</span>
-                                        <label className="flex items-center gap-2 cursor-pointer text-slate-600">
-                                            <input
-                                                type="checkbox"
-                                                checked={showAllHistory}
-                                                onChange={(e) => { setShowAllHistory(e.target.checked); setHistoryPage(1); }}
-                                                className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                                            />
-                                            <span>Tampilkan semua transaksi</span>
-                                        </label>
-                                    </div>
-                                    <label className="flex items-center gap-2 text-slate-600">
-                                        <span className="font-semibold">Urutkan:</span>
-                                        <select
-                                            value={historySort}
-                                            onChange={(e) => { setHistorySort(e.target.value); setHistoryPage(1); }}
-                                            className="p-2 bg-slate-50 border border-slate-200 rounded-lg"
-                                        >
-                                            <option value="dateDesc">Tanggal terbaru</option>
-                                            <option value="dateAsc">Tanggal terlama</option>
-                                            <option value="name">Nama vaksin</option>
-                                            <option value="id">ID vaksin</option>
-                                        </select>
-                                    </label>
-                                </div>
-                                <input type="file" ref={fileInputRef} onChange={handleFileUpload} accept=".csv" className="hidden" />
-                                <div className="space-y-2">
-                                    {paginatedHistory.length === 0 ? (
-                                        <div className="text-center py-10 bg-white rounded-2xl border border-dashed border-slate-300 text-sm text-slate-400">
-                                            Tidak ada transaksi pada tanggal ini.
-                                        </div>
-                                    ) : paginatedHistory.map(tx => (
-                                        <div key={tx.id} className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex flex-col md:flex-row justify-between gap-3 text-xs">
-                                            <div className="flex items-start space-x-3">
-                                                <div className={`p-2 rounded-xl ${tx.type === 'masuk' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
-                                                    {tx.type === 'masuk' ? <TrendingUp className="w-5 h-5" /> : <TrendingDown className="w-5 h-5" />}
-                                                </div>
-                                                <div>
-                                                    <div className="flex items-center space-x-2">
-                                                        <span className="font-bold text-sm">{tx.vaccineName}</span>
-                                                        <span className="bg-slate-100 px-1.5 py-0.5 rounded font-mono text-[10px]">{tx.lotId}</span>
-                                                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${tx.type === 'masuk' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>{tx.type.toUpperCase()}</span>
-                                                    </div>
-                                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 mt-2 text-slate-500">
-                                                        <div>Batch: <b className="text-slate-800">{tx.batchNo}</b></div>
-                                                        <div>ED: <b className="text-rose-600">{tx.expireDate}</b></div>
-                                                        <div>Sumber/Untuk: <b className="text-slate-800">{tx.sourceOrFor}</b></div>
-                                                        <div>Jumlah: <b className="text-slate-800">{tx.qty} {normalizeVaccineMeta(tx.vaccineName, tx.dose, tx.unit).unit}</b></div>
-                                                    </div>
-                                                    <div className="text-slate-400 mt-1">{tx.date}</div>
-                                                </div>
-                                            </div>
-                                        </div>
-                                    ))}
-                                </div>
-                                {filteredHistory.length > 0 && (
-                                    <div className="flex flex-col sm:flex-row justify-between items-center gap-3 bg-white p-3 rounded-2xl border border-slate-100 text-xs">
-                                        <span className="text-slate-500">Menampilkan {(safeHistoryPage - 1) * historyPerPage + 1}–{Math.min(safeHistoryPage * historyPerPage, filteredHistory.length)} dari {filteredHistory.length} transaksi</span>
-                                        <div className="flex items-center gap-2">
-                                            <button type="button" onClick={() => setHistoryPage(Math.max(1, safeHistoryPage - 1))} disabled={safeHistoryPage === 1} className="px-3 py-2 rounded-lg bg-slate-100 text-slate-600 disabled:opacity-40">Sebelumnya</button>
-                                            <span className="font-semibold text-slate-600">Halaman {safeHistoryPage} / {historyTotalPages}</span>
-                                            <button type="button" onClick={() => setHistoryPage(Math.min(historyTotalPages, safeHistoryPage + 1))} disabled={safeHistoryPage === historyTotalPages} className="px-3 py-2 rounded-lg bg-slate-100 text-slate-600 disabled:opacity-40">Berikutnya</button>
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-                        )}
-
-                        {activeTab === 'card' && (
-                            <div className="space-y-6">
-                                <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                    <div>
-                                        <label className="block text-xs font-bold text-slate-500 mb-1">Pilih Vaksin</label>
-                                        <select value={cardVaxId} onChange={(e) => { setCardVaxId(e.target.value); setCardLotId(''); }} className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-sm">
-                                            <option value="">-- Pilih Vaksin --</option>
-                                            {vaccines.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
-                                        </select>
-                                    </div>
-                                    <div>
-                                        <label className="block text-xs font-bold text-slate-500 mb-1">Pilih Lot ID</label>
-                                        <select value={cardLotId} onChange={(e) => setCardLotId(e.target.value)} disabled={!cardVaxId} className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-sm disabled:bg-slate-100">
-                                            <option value="">-- Pilih Lot ID --</option>
-                                            {calculatedStock.find(v => v.id === cardVaxId)?.lots.map(l => <option key={l.lotId} value={l.lotId}>{l.lotId} (Batch: {l.batchNo})</option>)}
-                                        </select>
-                                    </div>
-                                </div>
-
-                                {stockCard ? (
-                                    <div className="bg-white rounded-3xl shadow-sm border border-slate-100 overflow-hidden">
-                                        <div className="bg-emerald-600 p-6 text-white">
-                                            <div className="flex justify-between items-start">
-                                                <div className="flex-1">
-                                                    <h2 className="text-2xl font-black uppercase leading-tight">{stockCard.identity.name}</h2>
-                                                    <p className="text-emerald-100 text-sm font-medium">Kartu Stok Vaksin</p>
-                                                </div>
-                                                <div className="text-right">
-                                                    <p className="text-xs opacity-80">Lot ID</p>
-                                                    <p className="font-mono font-bold text-lg">{stockCard.identity.lotId}</p>
-                                                </div>
-                                            </div>
-                                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 mt-6 pt-6 border-t border-white/20 text-xs">
-                                                <div><p className="opacity-70">Tgl Terima</p><p className="font-bold">{stockCard.identity.receiptDate}</p></div>
-                                                <div><p className="opacity-70">No Batch</p><p className="font-bold">{stockCard.identity.batch}</p></div>
-                                                <div><p className="opacity-70">Kadaluarsa</p><p className="font-bold">{stockCard.identity.exp}</p></div>
-                                                <div><p className="opacity-70">Produsen</p><p className="font-bold">{stockCard.identity.prod}</p></div>
-                                                <div><p className="opacity-70">Satuan (Dosis/Unit)</p><p className="font-bold">{stockCard.identity.dose} / {stockCard.identity.unit}</p></div>
-                                            </div>
-                                        </div>
-                                        <div className="p-4 space-y-4">
-                                            <div className="flex justify-end">
-                                                <button onClick={downloadStockCardCSV} className="bg-slate-800 text-white text-xs font-bold px-4 py-2 rounded-xl flex items-center space-x-2 hover:bg-slate-900 transition shadow-sm">
-                                                    <FileDown className="w-3.5 h-3.5" />
-                                                    <span>Download CSV Kartu Stok</span>
-                                                </button>
-                                            </div>
-                                            <div className="overflow-x-auto">
-                                                <table className="w-full text-left text-xs border-collapse">
-                                                    <thead>
-                                                        <tr className="bg-slate-100 text-slate-600">
-                                                            <th className="p-3 border-b font-bold">Tanggal</th>
-                                                            <th className="p-3 border-b font-bold text-center">Masuk</th>
-                                                            <th className="p-3 border-b font-bold text-center">Keluar</th>
-                                                            <th className="p-3 border-b font-bold">Sumber / Peruntukan</th>
-                                                            <th className="p-3 border-b font-bold text-right">Saldo Stok</th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody>
-                                                        {stockCard.rows.map((row, idx) => (
-                                                            <tr key={idx} className="hover:bg-slate-50 border-b border-slate-100">
-                                                                <td className="p-3">{row.date}</td>
-                                                                <td className="p-3 text-center font-medium text-emerald-600">{row.in > 0 ? row.in : '-'}</td>
-                                                                <td className="p-3 text-center font-medium text-rose-600">{row.out > 0 ? row.out : '-'}</td>
-                                                                <td className="p-3 text-slate-500">{row.sourceOrFor}</td>
-                                                                <td className="p-3 text-right font-black">{row.balance}</td>
-                                                            </tr>
-                                                        ))}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        </div>
-                                    </div>
-                                ) : (
-                                    <div className="text-center py-20 bg-white rounded-3xl border border-dashed border-slate-300">
-                                        <FileText className="w-12 h-12 text-slate-300 mx-auto mb-3" />
-                                        <p className="text-slate-400 text-sm">Silakan pilih vaksin dan lot ID untuk melihat kartu stok.</p>
-                                    </div>
-                                )}
-                            </div>
-                        )}
-
-                        {activeTab === 'expired' && (
-                            <div className="space-y-4">
-                                <div className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex items-center space-x-3">
-                                    <div className="bg-rose-100 text-rose-600 p-2 rounded-xl"><AlertCircle className="w-5 h-5" /></div>
-                                    <div>
-                                        <h2 className="font-bold">Lot Hampir/Sudah Kadaluarsa</h2>
-                                        <p className="text-xs text-slate-500">Menampilkan lot dengan sisa masa berlaku &lt; 30 hari.</p>
-                                    </div>
-                                </div>
-                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                                    {expiredLots.length === 0 ? (
-                                        <div className="col-span-full text-center py-12 bg-white rounded-3xl border border-dashed border-slate-300">
-                                            <p className="text-slate-400 text-sm">Tidak ada lot yang mendekati kadaluarsa.</p>
-                                        </div>
-                                    ) : (
-                                        expiredLots.map(lot => (
-                                            <div key={lot.lotId} className="bg-white p-4 rounded-2xl shadow-sm border-l-4 border-l-rose-500 border border-slate-100 space-y-3">
-                                                <div className="flex justify-between items-start">
-                                                    <div>
-                                                        <p className="text-[10px] text-slate-400 uppercase font-bold">{lot.vaxName}</p>
-                                                        <p className="font-mono font-bold text-emerald-700 text-sm">{lot.lotId}</p>
-                                                    </div>
-                                                    <div className="text-right">
-                                                        <p className="text-rose-600 font-black text-sm">{lot.expireDate}</p>
-                                                        <p className={`text-[10px] font-bold ${lot.daysLeft < 0 ? 'text-rose-700' : 'text-amber-600'}`}>
-                                                            {lot.daysLeft < 0 ? 'SUDAH EXPIRED' : `${lot.daysLeft} Hari Lagi`}
-                                                        </p>
-                                                    </div>
-                                                </div>
-                                                <div className="grid grid-cols-2 gap-2 text-xs text-slate-500 bg-slate-50 p-2 rounded-lg">
-                                                    <div>Batch: <b className="text-slate-700">{lot.batchNo}</b></div>
-                                                    <div className="text-right">Sisa: <b className="text-slate-700">{lot.currentUnits} {lot.unitName}</b><br/><span className="text-[10px] text-emerald-700">{lot.currentDoses} dosis</span></div>
-                                                </div>
-                                            </div>
-                                        ))
-                                    )}
-                                </div>
-                            </div>
-                        )}
-                    </main>
-
-                    {/* MODALS (TETAP SAMA SEPERTI SEBELUMNYA) */}
-                    {isVaxModalOpen && (
-                        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                            <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl space-y-4">
-                                <div className="flex justify-between items-center border-b pb-3 border-slate-100">
-                                    <h3 className="font-bold text-base">Tambah Jenis Vaksin</h3>
-                                    <button onClick={() => setIsVaxModalOpen(false)} className="text-slate-400"><X className="w-5 h-5" /></button>
-                                </div>
-                                <form onSubmit={handleAddVaccine} className="space-y-3 text-xs">
-                                    <div><label className="block text-slate-600 font-semibold mb-1">Nama Vaksin *</label><input required type="text" value={vaxForm.name} onChange={(e) => setVaxForm({...vaxForm, name: e.target.value})} className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl" placeholder="Contoh: BCG" /></div>
-                                    <div><label className="block text-slate-600 font-semibold mb-1">Kategori *</label><select value={vaxForm.category} onChange={(e) => setVaxForm({...vaxForm, category: e.target.value})} className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl"><option value="Vaksin Wajib">Vaksin Wajib</option><option value="Vaksin Pilihan">Vaksin Pilihan</option><option value="Vaksin Khusus">Vaksin Khusus</option></select></div>
-                                    <div><label className="block text-slate-600 font-semibold mb-1">Batas Minimum Stok *</label><input required type="number" value={vaxForm.minStock} onChange={(e) => setVaxForm({...vaxForm, minStock: e.target.value})} className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl" /></div>
-                                    <button type="submit" className="w-full py-3 bg-emerald-600 text-white font-bold rounded-xl shadow-md">Simpan Master</button>
-                                </form>
-                            </div>
-                        </div>
-                    )}
-
-                    {isCsvPreviewOpen && (
-                        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                            <div className="bg-white rounded-3xl max-w-6xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-hidden flex flex-col">
-                                <div className="flex justify-between items-center border-b pb-3 border-slate-100">
-                                    <h3 className="font-bold text-lg text-slate-800">Review Data Impor CSV</h3>
-                                    <button onClick={() => setIsCsvPreviewOpen(false)} className="text-slate-400 hover:text-slate-600"><X className="w-6 h-6" /></button>
-                                </div>
-                                <p className="text-xs text-slate-500 italic">Silakan periksa data di bawah ini sebelum disimpan.</p>
-                                <div className="overflow-auto flex-1 border rounded-2xl">
-                                    <table className="w-full text-left text-xs border-collapse">
-                                        <thead className="bg-slate-100 sticky top-0">
-                                            <tr>
-                                                <th className="p-3 border-b">Tanggal</th>
-                                                <th className="p-3 border-b">Sumber</th>
-                                                <th className="p-3 border-b">Nama Vaksin</th>
-                                                <th className="p-3 border-b">Merk</th>
-                                                <th className="p-3 border-b">Batch</th>
-                                                <th className="p-3 border-b">Exp</th>
-                                                <th className="p-3 border-b">Dosis</th>
-                                                <th className="p-3 border-b">Satuan</th>
-                                                <th className="p-3 border-b">Jumlah</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {csvPreviewItems.map((item, idx) => (
-                                                <tr key={item.tempId} className="hover:bg-slate-50">
-                                                    <td className="p-2 border-b"><input type="date" value={item.date} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].date = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded" /></td>
-                                                    <td className="p-2 border-b"><input type="text" value={item.source} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].source = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded" /></td>
-                                                    <td className="p-2 border-b"><input type="text" value={item.vaxName} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].vaxName = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded font-bold" /></td>
-                                                    <td className="p-2 border-b"><input type="text" value={item.producer} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].producer = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded" /></td>
-                                                    <td className="p-2 border-b"><input type="text" value={item.batchNo} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].batchNo = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded uppercase" /></td>
-                                                    <td className="p-2 border-b"><input type="date" value={item.expireDate} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].expireDate = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded" /></td>
-                                                    <td className="p-2 border-b"><input type="text" value={item.dose} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].dose = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded" /></td>
-                                                    <td className="p-2 border-b"><input type="text" value={item.unit} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].unit = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded" /></td>
-                                                    <td className="p-2 border-b"><input type="number" value={item.qty} onChange={(e) => { const n = [...csvPreviewItems]; n[idx].qty = e.target.value; setCsvPreviewItems(n); }} className="w-full p-1 border rounded" /></td>
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                    </table>
-                                </div>
-                                <div className="flex justify-end space-x-3 pt-4">
-                                    <button onClick={() => setIsCsvPreviewOpen(false)} className="px-6 py-2 bg-slate-200 text-slate-600 font-bold rounded-xl hover:bg-slate-300 transition">Batal</button>
-                                    <button onClick={confirmCsvImport} disabled={isSyncing} className={`px-6 py-2 bg-emerald-600 text-white font-bold rounded-xl shadow-md transition ${isSyncing ? 'bg-slate-400 cursor-not-allowed' : 'hover:bg-emerald-700'}`}>
-                                        {isSyncing ? 'Menyimpan...' : 'Konfirmasi & Simpan'}
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
-                    {isTxModalOpen && (
-                        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                            <div className="bg-white rounded-3xl max-w-4xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
-                                <div className="flex justify-between items-center border-b pb-3 border-slate-100">
-                                    <h3 className="font-bold text-base">Catat Mutasi (Batch Entry)</h3>
-                                    <button onClick={() => setIsTxModalOpen(false)} className="text-slate-400"><X className="w-5 h-5" /></button>
-                                </div>
-                                <div className="flex gap-2 mb-4">
-                                    <button onClick={() => { setTxType('masuk'); setTxItems([{}]); }} className={`flex-1 py-2 rounded-xl font-bold transition ${txType === 'masuk' ? 'bg-emerald-600 text-white shadow' : 'bg-slate-100 text-slate-600'}`}>VAKSIN MASUK</button>
-                                    <button onClick={() => { setTxType('keluar'); setTxItems([{}]); }} className={`flex-1 py-2 rounded-xl font-bold transition ${txType === 'keluar' ? 'bg-rose-600 text-white shadow' : 'bg-slate-100 text-slate-600'}`}>VAKSIN KELUAR</button>
-                                </div>
-                                <form onSubmit={handleSaveTransactions} className="space-y-4 text-xs">
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-200">
-                                        <div><label className="block font-semibold mb-1">Tanggal *</label><input required type="date" value={txHeader.date} onChange={(e) => setTxHeader({...txHeader, date: e.target.value})} className="w-full p-2 bg-white border rounded-lg" /></div>
-                                        <div><label className="block font-semibold mb-1">{txType === 'masuk' ? 'Sumber Vaksin *' : 'Peruntukan *'}</label><input required type="text" value={txHeader.sourceOrFor} onChange={(e) => setTxHeader({...txHeader, sourceOrFor: e.target.value})} className="w-full p-2 bg-white border rounded-lg" placeholder="Contoh: Dinkes / Puskesmas A" /></div>
-                                    </div>
-                                    <div className="overflow-x-auto">
-                                        <table className="w-full text-left border-collapse">
-                                            <thead><tr className="text-slate-500"><th className="p-2 border-b">Vaksin</th>{txType === 'masuk' ? (<><th className="p-2 border-b">Merk</th><th className="p-2 border-b">Batch</th><th className="p-2 border-b">Kadaluarsa</th><th className="p-2 border-b">Dosis/kemasan</th><th className="p-2 border-b">Satuan</th></>) : (<th className="p-2 border-b">ID Masuk (Lot ID)</th>)}<th className="p-2 border-b">Jumlah Satuan</th><th className="p-2 border-b">Total Dosis</th><th className="p-2 border-b w-10"></th></tr></thead>
-                                            <tbody>
-                                                {txItems.map((item, idx) => (
-                                                    <tr key={idx}>
-                                                        <td className="p-2 border-b"><select required value={item.vaccineId} onChange={(e) => { const n = [...txItems]; const selected = vaccines.find(v => v.id === e.target.value); const meta = selected ? normalizeVaccineMeta(selected.name, selected.dose, selected.unit, selected) : {dose:'',unit:''}; n[idx] = {...n[idx], vaccineId:e.target.value, dose:meta.dose, unit:meta.unit}; setTxItems(n); }} className="w-full p-1.5 bg-slate-50 border rounded">
-                                                            <option value="">-- Pilih --</option>
-                                                            {vaccines.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
-                                                        </select></td>
-                                                        {txType === 'masuk' ? (
-                                                            <>
-                                                                <td className="p-2 border-b"><input type="text" value={item.producer} onChange={(e) => { const n = [...txItems]; n[idx].producer = e.target.value; setTxItems(n); }} className="w-full p-1.5 border rounded" /></td>
-                                                                <td className="p-2 border-b"><input type="text" value={item.batchNo} onChange={(e) => { const n = [...txItems]; n[idx].batchNo = e.target.value; setTxItems(n); }} className="w-full p-1.5 border rounded uppercase" /></td>
-                                                                <td className="p-2 border-b"><input type="date" value={item.expireDate} onChange={(e) => { const n = [...txItems]; n[idx].expireDate = e.target.value; setTxItems(n); }} className="w-full p-1.5 border rounded" /></td>
-                                                                <td className="p-2 border-b"><input type="number" min="1" step="1" value={item.dose || ''} readOnly className="w-full p-1.5 border rounded bg-slate-100 font-bold" title="Dosis per satuan mengikuti standar/master vaksin" /></td>
-                                                                <td className="p-2 border-b"><input type="text" value={item.unit || ''} readOnly className="w-full p-1.5 border rounded bg-slate-100 font-bold" /></td>
-                                                            </>
-                                                        ) : (
-                                                            <td className="p-2 border-b"><select required value={item.lotId} onChange={(e) => { const n = [...txItems]; n[idx].lotId = e.target.value; setTxItems(n); }} className="w-full p-1.5 border rounded">
-                                                                <option value="">-- Pilih ID Masuk --</option>
-                                                                {calculatedStock.find(v => v.id === item.vaccineId)?.lots.filter(l => l.currentUnits > 0).map(l => <option key={l.lotId} value={l.lotId}>{l.lotId} (Sisa: {l.currentUnits} {l.unitName})</option>)}
-                                                            </select></td>
-                                                        )}
-                                                        <td className="p-2 border-b"><input required min="1" type="number" value={item.qty || ''} onChange={(e) => { const n = [...txItems]; n[idx].qty = e.target.value; setTxItems(n); }} className="w-full p-1.5 border rounded" /></td>
-                                                        <td className="p-2 border-b text-center font-bold text-emerald-700">{(Number(item.qty) || 0) * (Number(item.dose) || (item.vaccineId ? normalizeVaccineMeta(vaccines.find(v => v.id === item.vaccineId)?.name, '', '', vaccines.find(v => v.id === item.vaccineId) || {}).dose : 0)) || '-'} dosis</td>
-                                                        <td className="p-2 border-b text-center"><button type="button" onClick={() => { const n = [...txItems]; n.splice(idx,1); setTxItems(n.length ? n : [{}]); }} className="text-rose-400"><Trash2 className="w-4 h-4" /></button></td>
-                                                    </tr>
-                                                ))}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                    <button type="button" onClick={() => setTxItems([...txItems, {}])} className="flex items-center space-x-1 text-emerald-600 font-bold py-2 px-4 rounded-lg border border-emerald-600 hover:bg-emerald-50 transition"><PlusCircle className="w-4 h-4" /><span>Tambah Baris</span></button>
-                                    <button type="submit" disabled={isSyncing} className={`w-full py-3 text-white font-bold rounded-xl shadow-md transition ${isSyncing ? 'bg-slate-400 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-700'}`}>
-                                        {isSyncing ? 'Sedang Mengirim Data...' : 'Simpan & Sync Cloud'}
-                                    </button>
-                                </form>
-                            </div>
-                        </div>
-                    )}
-
-                    <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-6 py-2 flex justify-around items-center md:hidden z-30 shadow-lg">
-                        <button onClick={() => setActiveTab('stock')} className={`flex flex-col items-center space-y-1 ${activeTab === 'stock' ? 'text-emerald-600 font-bold' : 'text-slate-400'}`}><Package className="w-5 h-5" /><span className="text-[10px]">Stok</span></button>
-                        <button onClick={() => setActiveTab('transactions')} className={`flex flex-col items-center space-y-1 ${activeTab === 'transactions' ? 'text-emerald-600 font-bold' : 'text-slate-400'}`}><ArrowLeftRight className="w-5 h-5" /><span className="text-[10px]">Transaksi</span></button>
-                        <button onClick={() => setActiveTab('card')} className={`flex flex-col items-center space-y-1 ${activeTab === 'card' ? 'text-emerald-600 font-bold' : 'text-slate-400'}`}><FileText className="w-5 h-5" /><span className="text-[10px]">Kartu Stok</span></button>
-                        <button onClick={() => setActiveTab('expired')} className={`flex flex-col items-center space-y-1 ${activeTab === 'expired' ? 'text-emerald-600 font-bold' : 'text-slate-400'}`}><AlertCircle className="w-5 h-5" /><span className="text-[10px]">Expired</span></button>
-                    </nav>
-                </div>
-            );
-        }
-
-        const root = ReactDOM.createRoot(document.getElementById('root'));
-        root.render(<App />);
-    </script>
-</body>
-</html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>ImunStok</title>
+<style>
+:root{--p:#00685f;--pc:#89f5e7;--s:#f7f9fb;--t:#191c1e;--m:#566562;--e:#ba1a1a;--ec:#ffdad6;--g:#006947;--gc:#d5f7e8;--a:#7a5900;--ac:#ffefc2}
+*{box-sizing:border-box}
+body{margin:0;font:14px/20px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--s);color:var(--t);padding:64px 16px 92px;max-width:640px;margin:auto}
+header{position:fixed;top:0;left:0;right:0;height:56px;background:#f7f9fbee;backdrop-filter:blur(12px);display:flex;align-items:center;gap:10px;padding:0 16px;z-index:9;box-shadow:0 1px 8px #0001}
+header .lg{width:32px;height:32px;border-radius:50%;background:var(--p);color:#fff;display:grid;place-items:center;font-weight:700}
+header b{font-size:18px}header small{display:block;color:var(--m);font-size:11px;line-height:12px}
+h2{font-size:16px;margin:22px 0 8px}
+.card{background:#fff;border-radius:12px;padding:14px;margin-bottom:10px;box-shadow:0 1px 3px #0001;display:block}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.row2{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-top:1px solid #e6e8ea;font-size:13px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mu{color:var(--m);font-size:12px;line-height:16px}
+.hero{background:var(--p);color:#fff;border-radius:12px;padding:16px;margin:10px 0}
+.hero .big{font-size:34px;line-height:40px;font-weight:700}.hero small{font-size:15px;color:var(--pc)}.hero .mu{color:#c7f3ee}
+.num{font-size:22px;font-weight:700}.g{color:var(--g)}
+.pill{font-size:11px;padding:2px 9px;border-radius:99px;background:#e6e8ea;white-space:nowrap}
+.pill.r{background:var(--ec);color:#93000a}.pill.a{background:var(--ac);color:var(--a)}.pill.g{background:var(--gc);color:var(--g)}
+.btn{min-height:46px;border:0;border-radius:8px;background:#fff;color:var(--t);font:600 14px system-ui;box-shadow:0 1px 3px #0001;cursor:pointer;padding:0 12px;width:100%}
+.btn.pr{background:var(--p);color:#fff}.btn:active{transform:scale(.98)}
+label{display:block;font-size:12px;font-weight:600;margin-bottom:10px}
+input,select{width:100%;min-height:44px;margin-top:4px;padding:0 10px;border:1px solid #bcc9c6;border-radius:8px;font:14px system-ui;background:#fff}
+.bar{height:6px;background:#eceef0;border-radius:9px;overflow:hidden;margin:10px 0 4px}.bar i{display:block;height:100%;background:var(--p)}
+details summary{list-style:none;cursor:pointer}summary::-webkit-details-marker{display:none}
+.del{background:none;border:0;color:var(--e);font-size:12px;cursor:pointer;padding:4px}
+nav{position:fixed;bottom:0;left:0;right:0;height:64px;background:#f7f9fbee;backdrop-filter:blur(12px);display:flex;justify-content:space-around;padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -1px 8px #0001;z-index:9}
+nav a{flex:1;max-width:120px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:11px;color:var(--m);cursor:pointer;gap:2px}
+nav a span{font-size:20px;line-height:22px}nav a.on{color:var(--p);font-weight:700}
+#pend:empty{display:none}
+body.wide{max-width:1100px}
+.kc{background:#fff;border-radius:12px;overflow:hidden;margin-bottom:16px;box-shadow:0 1px 3px #0001}
+.kh{background:#05966b;color:#fff;padding:20px 24px}
+.kh .t{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.kh h3{margin:0;font-size:28px;line-height:32px}.kh .lot{text-align:right}.kh .lot b{display:block;font-size:22px}
+.kh small{display:block;opacity:.8;font-size:12px}
+.ki{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;border-top:1px solid #ffffff40;margin-top:16px;padding-top:16px}
+.kd{text-align:right;padding:14px 16px 0}.btn.dk{background:#1e293b;color:#fff;width:auto;border-radius:99px;padding:0 20px}
+.kw{overflow-x:auto;padding:10px 12px 12px}
+.kc table{width:100%;border-collapse:collapse;font-size:13px}
+.kc th{background:#f1f4f9;text-align:left;padding:12px 10px;white-space:nowrap}
+.kc td{padding:12px 10px;border-top:1px solid #e6e8ea}
+.kc .c{text-align:center}.kc .r{text-align:right;font-weight:700}.kc .gi{color:#05966b;font-weight:600}.kc .ro{color:#e11d48;font-weight:600}.kc .mt{color:var(--m)}
+#toast{position:fixed;bottom:76px;left:50%;transform:translateX(-50%);background:#2d3133;color:#eff1f3;padding:8px 16px;border-radius:99px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:20}
+</style></head><body>
+<header><div class="lg">I</div><div><b>ImunStok</b><small id="sub">Beranda</small></div><span id="pend" class="pill a" style="margin-left:auto"></span></header>
+<main id="app"></main>
+<nav>
+<a data-v="beranda" onclick="go('beranda')"><span>🏠</span>Beranda</a>
+<a data-v="stok" onclick="go('stok')"><span>📦</span>Stok</a>
+<a data-v="kartu" onclick="go('kartu')"><span>📒</span>Kartu</a>
+<a data-v="masuk" onclick="go('masuk')"><span>➕</span>Masuk</a>
+<a data-v="keluar" onclick="go('keluar')"><span>➖</span>Keluar</a>
+</nav>
+<div id="toast"></div>
+<script>
+const SEED={"master":[{"id":"V-1788168176619","nama":"HB0","min":53},{"id":"V-1788170452063","nama":"BCG","min":20},{"id":"V-1788168086284","nama":"OPV","min":45},{"id":"V-1788168138248","nama":"DPT-HB-Hib","min":55},{"id":"V-1788168103759","nama":"PCV","min":40},{"id":"V-1788168158353","nama":"ROTAVIRUS","min":40},{"id":"V-1788166807842","nama":"IPV","min":30},{"id":"V-1788170518454","nama":"MR","min":30},{"id":"V-1788168191471","nama":"Td","min":40},{"id":"V-1788168200026","nama":"DT","min":10},{"id":"V-1788168218023","nama":"HPV","min":10}],"masuk":[{"id":"mr1","tgl":"2026-08-31","nama":"MR","merk":"MR","batch":"0125N174B","exp":"2028-05-30","dosis":10,"satuan":"vial","jumlah":16,"sumber":"Stok Awal"},{"id":"ipv1","tgl":"2026-08-31","nama":"IPV","merk":"IPV","batch":"21001725","exp":"2028-09-22","dosis":5,"satuan":"vial","jumlah":28,"sumber":"Stok Awal"},{"id":"opv1","tgl":"2026-08-31","nama":"OPV","merk":"OPV","batch":"20501225","exp":"2027-03-27","dosis":10,"satuan":"vial","jumlah":35,"sumber":"Stok Awal"},{"id":"bcg1","tgl":"2026-08-31","nama":"BCG","merk":"BCG","batch":"0374MA097","exp":"2027-02-28","dosis":20,"satuan":"vial","jumlah":5,"sumber":"Stok Awal"},{"id":"bcg2","tgl":"2026-08-31","nama":"BCG","merk":"BCG","batch":"0375MA061","exp":"2027-08-31","dosis":20,"satuan":"vial","jumlah":50,"sumber":"Stok Awal"},{"id":"pcv1","tgl":"2026-08-31","nama":"PCV","merk":"Pfizer","batch":"VPCB25029","exp":"2027-10-24","dosis":4,"satuan":"vial","jumlah":34,"sumber":"Stok Awal"},{"id":"rotavirus1","tgl":"2026-08-31","nama":"ROTAVIRUS","merk":"ROTAVAC","batch":"61Q25007A","exp":"2027-04-30","dosis":5,"satuan":"vial","jumlah":50,"sumber":"Stok Awal"},{"id":"rotavirus2","tgl":"2026-08-31","nama":"ROTAVIRUS","merk":"ROTAVAC","batch":"61Q25025A","exp":"2027-07-30","dosis":5,"satuan":"vial","jumlah":10,"sumber":"Stok Awal"},{"id":"dpt-hb-hib1","tgl":"2026-08-31","nama":"DPT-HB-Hib","merk":"Pentavac","batch":"2865X002A","exp":"2027-06-30","dosis":10,"satuan":"vial","jumlah":34,"sumber":"Stok Awal"},{"id":"mr2","tgl":"2026-09-01","nama":"MR","merk":"MR","batch":"012N159A","exp":"2028-05-31","dosis":10,"satuan":"vial","jumlah":50,"sumber":"Dinkes"},{"id":"opv2","tgl":"2026-09-01","nama":"OPV","merk":"OPV","batch":"20503425","exp":"2027-11-10","dosis":10,"satuan":"vial","jumlah":100,"sumber":"Dinkes"},{"id":"rotavirus3","tgl":"2026-09-01","nama":"ROTAVIRUS","merk":"Rotavac","batch":"61Q25043A","exp":"2027-08-31","dosis":5,"satuan":"vial","jumlah":25,"sumber":"Dinkes"},{"id":"ipv2","tgl":"2026-09-01","nama":"IPV","merk":"IPV","batch":"21001725","exp":"2028-09-22","dosis":5,"satuan":"vial","jumlah":30,"sumber":"Dinkes"},{"id":"dpt-hb-hib2","tgl":"2026-09-01","nama":"DPT-HB-Hib","merk":"DPT","batch":"2865X006B","exp":"2027-08-31","dosis":10,"satuan":"vial","jumlah":30,"sumber":"Dinkes"},{"id":"hb01","tgl":"2026-08-31","nama":"HB0","merk":"HB0","batch":"36500325","exp":"2028-03-31","dosis":1,"satuan":"tube","jumlah":15,"sumber":"Stok Awal"},{"id":"td1","tgl":"2026-08-31","nama":"Td","merk":"Td","batch":"4600324","exp":"2027-06-30","dosis":10,"satuan":"vial","jumlah":172,"sumber":"Stok Awal"},{"id":"dt1","tgl":"2026-08-31","nama":"DT","merk":"DT","batch":"6000425","exp":"2028-12-31","dosis":10,"satuan":"vial","jumlah":16,"sumber":"Stok Awal"},{"id":"hpv1","tgl":"2026-08-31","nama":"HPV","merk":"HPV","batch":"4016724","exp":"2027-06-30","dosis":1,"satuan":"vial","jumlah":67,"sumber":"Stok Awal"},{"id":"hpv2","tgl":"2026-08-31","nama":"HPV","merk":"HPV","batch":"4016824","exp":"2027-06-30","dosis":1,"satuan":"vial","jumlah":303,"sumber":"Stok Awal"},{"id":"dpt-hb-hib3","tgl":"2026-09-28","nama":"DPT-HB-Hib","merk":"Pentavac","batch":"2865X002A","exp":"2027-06-30","dosis":10,"satuan":"vial","jumlah":9,"sumber":"Dinkes"},{"id":"dpt-hb-hib4","tgl":"2026-09-28","nama":"DPT-HB-Hib","merk":"Pentavac","batch":"2865X006B","exp":"2027-08-31","dosis":10,"satuan":"vial","jumlah":11,"sumber":"Dinkes"},{"id":"pcv2","tgl":"2026-09-28","nama":"PCV","merk":"Valenina","batch":"VPCB25028","exp":"2027-10-23","dosis":4,"satuan":"vial","jumlah":50,"sumber":"Dinkes"},{"id":"ipv3","tgl":"2026-09-28","nama":"IPV","merk":"IPV","batch":"21001025","exp":"2028-07-28","dosis":5,"satuan":"vial","jumlah":10,"sumber":"Dinkes"},{"id":"ipv4","tgl":"2026-09-28","nama":"IPV","merk":"IPV","batch":"21001725","exp":"2028-09-22","dosis":5,"satuan":"vial","jumlah":10,"sumber":"Dinkes"},{"id":"ipv5","tgl":"2026-09-28","nama":"IPV","merk":"IPV","batch":"21000826","exp":"2029-03-30","dosis":5,"satuan":"vial","jumlah":10,"sumber":"Dinkes"},{"id":"rotavirus4","tgl":"2026-09-28","nama":"ROTAVIRUS","merk":"Rotavac","batch":"61Q25007A","exp":"2027-04-30","dosis":1,"satuan":"tube","jumlah":25,"sumber":"Dinkes"},{"id":"rotavirus5","tgl":"2026-09-28","nama":"ROTAVIRUS","merk":"Rotavac","batch":"61Q25043A","exp":"2027-08-31","dosis":1,"satuan":"tube","jumlah":25,"sumber":"Dinkes"},{"id":"bcg3","tgl":"2026-09-28","nama":"BCG","merk":"BCG","batch":"0375MA061","exp":"2027-08-31","dosis":20,"satuan":"vial","jumlah":30,"sumber":"Dinkes"},{"id":"mr3","tgl":"2026-09-28","nama":"MR","merk":"MR","batch":"0126N021A","exp":"2028-07-31","dosis":10,"satuan":"vial","jumlah":30,"sumber":"Dinkes"},{"id":"hpv3","tgl":"2026-09-28","nama":"HPV","merk":"HPV","batch":"40104125","exp":"2027-08-24","dosis":1,"satuan":"vial","jumlah":175,"sumber":"Dinkes"},{"id":"hb02","tgl":"2026-09-28","nama":"HB0","merk":"Vecon","batch":"1010101","exp":"2027-12-31","dosis":1,"satuan":"vial","jumlah":100,"sumber":"Dinkes"},{"id":"td2","tgl":"2026-11-11","nama":"Td","merk":"TD","batch":"4600824","exp":"2027-12-31","dosis":10,"satuan":"vial","jumlah":40,"sumber":"Dinkes"},{"id":"opv3","tgl":"2026-11-11","nama":"OPV","merk":"bOPV","batch":"20505625","exp":"2028-01-31","dosis":10,"satuan":"vial","jumlah":80,"sumber":"Dinkes"},{"id":"pcv3","tgl":"2026-11-11","nama":"PCV","merk":"Pneucia13","batch":"VPNA26017","exp":"2028-04-30","dosis":4,"satuan":"vial","jumlah":100,"sumber":"Dinkes"},{"id":"dpt-hb-hib5","tgl":"2026-11-11","nama":"DPT-HB-Hib","merk":"Pentavac","batch":"2865X019A","exp":"2028-04-30","dosis":10,"satuan":"vial","jumlah":50,"sumber":"Dinkes"},{"id":"ipv6","tgl":"2026-11-11","nama":"IPV","merk":"IPV","batch":"21001725","exp":"2028-09-30","dosis":5,"satuan":"vial","jumlah":50,"sumber":"Dinkes"},{"id":"mr4","tgl":"2026-11-11","nama":"MR","merk":"MR","batch":"025N174A","exp":"2028-05-31","dosis":10,"satuan":"vial","jumlah":50,"sumber":"Dinkes"},{"id":"rotavirus6","tgl":"2026-11-11","nama":"ROTAVIRUS","merk":"Rotavac","batch":"61Q25043A","exp":"2027-08-31","dosis":1,"satuan":"tube","jumlah":50,"sumber":"Dinkes"}],"keluar":[{"id":"k0001","idm":"dt1","tgl":"2026-09-02","jumlah":1,"untuk":"Bias SD 1 Arawa"},{"id":"k0002","idm":"mr1","tgl":"2026-09-02","jumlah":1,"untuk":"Bias SD 1 Arawa"},{"id":"k0003","idm":"td1","tgl":"2026-09-02","jumlah":10,"untuk":"Bias SD 1 Arawa"},{"id":"k0004","idm":"td1","tgl":"2026-09-03","jumlah":8,"untuk":"SD 6 ARAWA"},{"id":"k0005","idm":"hpv2","tgl":"2026-09-03","jumlah":19,"untuk":"SD 6 ARAWA"},{"id":"k0006","idm":"td1","tgl":"2026-09-04","jumlah":8,"untuk":"Bias SD 9 & 10 arawa"},{"id":"k0007","idm":"hpv2","tgl":"2026-09-04","jumlah":22,"untuk":"Bias SD 9 & 10 arawa"},{"id":"k0008","idm":"dt1","tgl":"2026-09-04","jumlah":1,"untuk":"Bias SD 9 & 10 arawa"},{"id":"k0009","idm":"mr1","tgl":"2026-09-04","jumlah":1,"untuk":"Bias SD 9 & 10 arawa"},{"id":"k0010","idm":"bcg1","tgl":"2026-09-04","jumlah":1,"untuk":"Posyandu cempaka3&4"},{"id":"k0011","idm":"opv1","tgl":"2026-09-04","jumlah":2,"untuk":"Posyandu cempaka3&4"},{"id":"k0012","idm":"pcv1","tgl":"2026-09-04","jumlah":1,"untuk":"Posyandu cempaka3&4"},{"id":"k0013","idm":"ipv1","tgl":"2026-09-04","jumlah":1,"untuk":"Posyandu cempaka3&4"},{"id":"k0014","idm":"mr1","tgl":"2026-09-04","jumlah":1,"untuk":"Posyandu cempaka3&4"},{"id":"k0015","idm":"rotavirus2","tgl":"2026-09-04","jumlah":1,"untuk":"Posyandu cempaka3&4"},{"id":"k0016","idm":"td1","tgl":"2026-09-05","jumlah":9,"untuk":"BIAS SD 1&5 LAWAWOI"},{"id":"k0017","idm":"dt1","tgl":"2026-09-05","jumlah":1,"untuk":"BIAS SD 1&5 LAWAWOI"},{"id":"k0018","idm":"hpv2","tgl":"2026-09-05","jumlah":26,"untuk":"BIAS SD 1&5 LAWAWOI"},{"id":"k0019","idm":"mr1","tgl":"2026-09-05","jumlah":1,"untuk":"BIAS SD 1&5 LAWAWOI"},{"id":"k0020","idm":"bcg1","tgl":"2026-09-05","jumlah":1,"untuk":"LYD TERATAI 4"},{"id":"k0021","idm":"opv1","tgl":"2026-09-05","jumlah":2,"untuk":"LYD TERATAI 4"},{"id":"k0022","idm":"dpt-hb-hib1","tgl":"2026-09-05","jumlah":1,"untuk":"LYD TERATAI 4"},{"id":"k0023","idm":"pcv1","tgl":"2026-09-05","jumlah":1,"untuk":"LYD TERATAI 4"},{"id":"k0024","idm":"ipv1","tgl":"2026-09-05","jumlah":1,"untuk":"LYD TERATAI 4"},{"id":"k0025","idm":"rotavirus2","tgl":"2026-09-05","jumlah":1,"untuk":"LYD TERATAI 4"},{"id":"k0026","idm":"hpv2","tgl":"2026-09-02","jumlah":17,"untuk":"SD 1 Arawa"},{"id":"k0027","idm":"td1","tgl":"2026-09-07","jumlah":4,"untuk":"Bias SD 2 & 4 carawali"},{"id":"k0028","idm":"hpv2","tgl":"2026-09-07","jumlah":15,"untuk":"Bias SD 2 & 4 carawali"},{"id":"k0029","idm":"opv1","tgl":"2026-09-07","jumlah":2,"untuk":"PYD bonsai1&2"},{"id":"k0030","idm":"dpt-hb-hib1","tgl":"2026-09-07","jumlah":1,"untuk":"PYD bonsai1&2"},{"id":"k0031","idm":"pcv1","tgl":"2026-09-07","jumlah":1,"untuk":"PYD bonsai1&2"},{"id":"k0032","idm":"ipv1","tgl":"2026-09-07","jumlah":2,"untuk":"PYD bonsai1&2"},{"id":"k0033","idm":"mr1","tgl":"2026-09-07","jumlah":1,"untuk":"PYD bonsai1&2"},{"id":"k0034","idm":"rotavirus2","tgl":"2026-09-07","jumlah":3,"untuk":"PYD bonsai1&2"},{"id":"k0035","idm":"td1","tgl":"2026-09-08","jumlah":9,"untuk":"Bias sd 3 arawa"},{"id":"k0036","idm":"hpv2","tgl":"2026-09-08","jumlah":32,"untuk":"Bias sd 3 arawa"},{"id":"k0037","idm":"dt1","tgl":"2026-09-08","jumlah":1,"untuk":"Bias sd 3 arawa"},{"id":"k0038","idm":"mr1","tgl":"2026-09-08","jumlah":1,"untuk":"Bias sd 3 arawa"},{"id":"k0039","idm":"td1","tgl":"2026-09-09","jumlah":5,"untuk":"Bias SD1&3 Carawali"},{"id":"k0040","idm":"hpv2","tgl":"2026-09-09","jumlah":16,"untuk":"Bias SD1&3 Carawali"},{"id":"k0041","idm":"dt1","tgl":"2026-09-09","jumlah":1,"untuk":"Bias SD1&3 Carawali"},{"id":"k0042","idm":"mr1","tgl":"2026-09-09","jumlah":1,"untuk":"Bias SD1&3 Carawali"},{"id":"k0043","idm":"opv1","tgl":"2026-09-09","jumlah":2,"untuk":"Posyandu Kamboja 1 & 2"},{"id":"k0044","idm":"pcv1","tgl":"2026-09-09","jumlah":2,"untuk":"Posyandu Kamboja 1 & 2"},{"id":"k0045","idm":"rotavirus2","tgl":"2026-09-09","jumlah":2,"untuk":"Posyandu Kamboja 1 & 2"},{"id":"k0046","idm":"hpv1","tgl":"2026-09-10","jumlah":9,"untuk":"BIAS SD 2 lainungan"},{"id":"k0047","idm":"td1","tgl":"2026-09-10","jumlah":4,"untuk":"BIAS SD 2 lainungan"},{"id":"k0048","idm":"bcg1","tgl":"2026-09-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan 2"},{"id":"k0049","idm":"opv1","tgl":"2026-09-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2"},{"id":"k0050","idm":"dpt-hb-hib1","tgl":"2026-09-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2"},{"id":"k0051","idm":"pcv1","tgl":"2026-09-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan 2"},{"id":"k0052","idm":"ipv1","tgl":"2026-09-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan 2"},{"id":"k0053","idm":"mr1","tgl":"2026-09-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan 2"},{"id":"k0054","idm":"rotavirus1","tgl":"2026-09-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2"},{"id":"k0055","idm":"td1","tgl":"2026-09-11","jumlah":10,"untuk":"Bias sd 1 dan sd 3 lainungan"},{"id":"k0056","idm":"hpv2","tgl":"2026-09-11","jumlah":28,"untuk":"Bias sd 1 dan sd 3 lainungan"},{"id":"k0057","idm":"dt1","tgl":"2026-09-11","jumlah":1,"untuk":"Bias sd 1 dan sd 3 lainungan"},{"id":"k0058","idm":"mr1","tgl":"2026-09-11","jumlah":1,"untuk":"Bias sd 1 dan sd 3 lainungan"},{"id":"k0059","idm":"bcg1","tgl":"2026-09-11","jumlah":1,"untuk":"Posyandu melati 1 dan 2 lainungan"},{"id":"k0060","idm":"opv1","tgl":"2026-09-11","jumlah":2,"untuk":"Posyandu melati 1 dan 2 lainungan"},{"id":"k0061","idm":"dpt-hb-hib1","tgl":"2026-09-11","jumlah":1,"untuk":"Posyandu melati 1 dan 2 lainungan"},{"id":"k0062","idm":"pcv1","tgl":"2026-09-11","jumlah":3,"untuk":"Posyandu melati 1 dan 2 lainungan"},{"id":"k0063","idm":"ipv1","tgl":"2026-09-11","jumlah":2,"untuk":"Posyandu melati 1 dan 2 lainungan"},{"id":"k0064","idm":"mr1","tgl":"2026-09-11","jumlah":1,"untuk":"Posyandu melati 1 dan 2 lainungan"},{"id":"k0065","idm":"rotavirus2","tgl":"2026-09-11","jumlah":2,"untuk":"Posyandu melati 1 dan 2 lainungan"},{"id":"k0066","idm":"td1","tgl":"2026-09-12","jumlah":7,"untuk":"Sd 5 arawa"},{"id":"k0067","idm":"hpv2","tgl":"2026-09-12","jumlah":18,"untuk":"Sd 5 arawa"},{"id":"k0068","idm":"dt1","tgl":"2026-09-12","jumlah":1,"untuk":"Sd 5 arawa"},{"id":"k0069","idm":"mr1","tgl":"2026-09-12","jumlah":1,"untuk":"Sd 5 arawa"},{"id":"k0070","idm":"bcg1","tgl":"2026-09-12","jumlah":1,"untuk":"Posyandu anggrek 3 toddabojo bangkai"},{"id":"k0071","idm":"opv1","tgl":"2026-09-12","jumlah":1,"untuk":"Posyandu anggrek 3 toddabojo bangkai"},{"id":"k0072","idm":"pcv1","tgl":"2026-09-12","jumlah":1,"untuk":"Posyandu anggrek 3 toddabojo bangkai"},{"id":"k0073","idm":"rotavirus2","tgl":"2026-09-12","jumlah":1,"untuk":"Posyandu anggrek 3 toddabojo bangkai"},{"id":"k0074","idm":"bcg2","tgl":"2026-09-14","jumlah":1,"untuk":"Posyandu mawar 1 & 2 uluale"},{"id":"k0075","idm":"opv1","tgl":"2026-09-14","jumlah":3,"untuk":"Posyandu mawar 1 & 2 uluale"},{"id":"k0076","idm":"dpt-hb-hib1","tgl":"2026-09-14","jumlah":1,"untuk":"Posyandu mawar 1 & 2 uluale"},{"id":"k0077","idm":"pcv1","tgl":"2026-09-14","jumlah":1,"untuk":"Posyandu mawar 1 & 2 uluale"},{"id":"k0078","idm":"ipv1","tgl":"2026-09-14","jumlah":1,"untuk":"Posyandu mawar 1 & 2 uluale"},{"id":"k0079","idm":"mr1","tgl":"2026-09-14","jumlah":1,"untuk":"Posyandu mawar 1 & 2 uluale"},{"id":"k0080","idm":"rotavirus1","tgl":"2026-09-14","jumlah":4,"untuk":"Posyandu mawar 1 & 2 uluale"},{"id":"k0081","idm":"bcg2","tgl":"2026-09-15","jumlah":1,"untuk":"Posyandu seruni 1 & 2 arawa"},{"id":"k0082","idm":"opv1","tgl":"2026-09-15","jumlah":3,"untuk":"Posyandu seruni 1 & 2 arawa"},{"id":"k0083","idm":"dpt-hb-hib1","tgl":"2026-09-15","jumlah":2,"untuk":"Posyandu seruni 1 & 2 arawa"},{"id":"k0084","idm":"pcv1","tgl":"2026-09-15","jumlah":3,"untuk":"Posyandu seruni 1 & 2 arawa"},{"id":"k0085","idm":"ipv1","tgl":"2026-09-15","jumlah":2,"untuk":"Posyandu seruni 1 & 2 arawa"},{"id":"k0086","idm":"mr1","tgl":"2026-09-15","jumlah":1,"untuk":"Posyandu seruni 1 & 2 arawa"},{"id":"k0087","idm":"rotavirus1","tgl":"2026-09-15","jumlah":3,"untuk":"Posyandu seruni 1 & 2 arawa"},{"id":"k0088","idm":"td1","tgl":"2026-09-16","jumlah":5,"untuk":"Bias Sd 2 lawawoi"},{"id":"k0089","idm":"hpv2","tgl":"2026-09-16","jumlah":13,"untuk":"Bias Sd 2 lawawoi"},{"id":"k0090","idm":"mr1","tgl":"2026-09-16","jumlah":1,"untuk":"Bias Sd 2 lawawoi"},{"id":"k0091","idm":"bcg2","tgl":"2026-09-16","jumlah":1,"untuk":"Posyandu teratai 3 batulappa"},{"id":"k0092","idm":"opv1","tgl":"2026-09-16","jumlah":2,"untuk":"Posyandu teratai 3 batulappa"},{"id":"k0093","idm":"dpt-hb-hib1","tgl":"2026-09-16","jumlah":1,"untuk":"Posyandu teratai 3 batulappa"},{"id":"k0094","idm":"pcv1","tgl":"2026-09-16","jumlah":1,"untuk":"Posyandu teratai 3 batulappa"},{"id":"k0095","idm":"mr1","tgl":"2026-09-16","jumlah":1,"untuk":"Posyandu teratai 3 batulappa"},{"id":"k0096","idm":"rotavirus1","tgl":"2026-09-16","jumlah":2,"untuk":"Posyandu teratai 3 batulappa"},{"id":"k0097","idm":"td1","tgl":"2026-09-17","jumlah":5,"untuk":"Sd 3 lawawoi kelurahan bangkai"},{"id":"k0098","idm":"hpv2","tgl":"2026-09-17","jumlah":13,"untuk":"Sd 3 lawawoi kelurahan bangkai"},{"id":"k0099","idm":"dt1","tgl":"2026-09-17","jumlah":1,"untuk":"Sd 3 lawawoi kelurahan bangkai"},{"id":"k0100","idm":"mr1","tgl":"2026-09-17","jumlah":1,"untuk":"Sd 3 lawawoi kelurahan bangkai"},{"id":"k0101","idm":"bcg2","tgl":"2026-09-17","jumlah":1,"untuk":"Posyandu teratai 1 batulappa"},{"id":"k0102","idm":"opv1","tgl":"2026-09-17","jumlah":1,"untuk":"Posyandu teratai 1 batulappa"},{"id":"k0103","idm":"pcv1","tgl":"2026-09-17","jumlah":1,"untuk":"Posyandu teratai 1 batulappa"},{"id":"k0104","idm":"ipv1","tgl":"2026-09-17","jumlah":1,"untuk":"Posyandu teratai 1 batulappa"},{"id":"k0105","idm":"rotavirus1","tgl":"2026-09-17","jumlah":3,"untuk":"Posyandu teratai 1 batulappa"},{"id":"k0106","idm":"td1","tgl":"2026-09-18","jumlah":2,"untuk":"Sd 4 lawawoi"},{"id":"k0107","idm":"hpv2","tgl":"2026-09-18","jumlah":6,"untuk":"Sd 4 lawawoi"},{"id":"k0108","idm":"opv1","tgl":"2026-09-18","jumlah":1,"untuk":"Posyandu asoka 3 dan 4"},{"id":"k0109","idm":"pcv1","tgl":"2026-09-18","jumlah":1,"untuk":"Posyandu asoka 3 dan 4"},{"id":"k0110","idm":"ipv1","tgl":"2026-09-18","jumlah":1,"untuk":"Posyandu asoka 3 dan 4"},{"id":"k0111","idm":"mr2","tgl":"2026-09-18","jumlah":1,"untuk":"Posyandu asoka 3 dan 4"},{"id":"k0112","idm":"rotavirus1","tgl":"2026-09-18","jumlah":2,"untuk":"Posyandu asoka 3 dan 4"},{"id":"k0113","idm":"td1","tgl":"2026-09-19","jumlah":5,"untuk":"Bias di sd al iman uluale"},{"id":"k0114","idm":"hpv2","tgl":"2026-09-19","jumlah":12,"untuk":"Bias di sd al iman uluale"},{"id":"k0115","idm":"bcg2","tgl":"2026-09-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2"},{"id":"k0116","idm":"opv1","tgl":"2026-09-19","jumlah":2,"untuk":"Posyandu asoka 1 dan asoka 2"},{"id":"k0117","idm":"dpt-hb-hib1","tgl":"2026-09-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2"},{"id":"k0118","idm":"pcv1","tgl":"2026-09-19","jumlah":2,"untuk":"Posyandu asoka 1 dan asoka 2"},{"id":"k0119","idm":"ipv1","tgl":"2026-09-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2"},{"id":"k0120","idm":"mr2","tgl":"2026-09-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2"},{"id":"k0121","idm":"rotavirus1","tgl":"2026-09-19","jumlah":2,"untuk":"Posyandu asoka 1 dan asoka 2"},{"id":"k0122","idm":"bcg2","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu anggrek 1 & 2 kel.bangkai"},{"id":"k0123","idm":"opv1","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu anggrek 1 & 2 kel.bangkai"},{"id":"k0124","idm":"dpt-hb-hib1","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu anggrek 1 & 2 kel.bangkai"},{"id":"k0125","idm":"pcv1","tgl":"2026-09-21","jumlah":2,"untuk":"Posyandu anggrek 1 & 2 kel.bangkai"},{"id":"k0126","idm":"mr2","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu anggrek 1 & 2 kel.bangkai"},{"id":"k0127","idm":"rotavirus1","tgl":"2026-09-21","jumlah":3,"untuk":"Posyandu anggrek 1 & 2 kel.bangkai"},{"id":"k0128","idm":"bcg2","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2 desa buae"},{"id":"k0129","idm":"opv1","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2 desa buae"},{"id":"k0130","idm":"dpt-hb-hib1","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2 desa buae"},{"id":"k0131","idm":"pcv1","tgl":"2026-09-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 2 desa buae"},{"id":"k0132","idm":"ipv1","tgl":"2026-09-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 2 desa buae"},{"id":"k0133","idm":"mr2","tgl":"2026-09-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2 desa buae"},{"id":"k0134","idm":"rotavirus1","tgl":"2026-09-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 2 desa buae"},{"id":"k0135","idm":"opv1","tgl":"2026-09-22","jumlah":1,"untuk":"Posyandu seruni 3 kel.arawa"},{"id":"k0136","idm":"pcv1","tgl":"2026-09-22","jumlah":1,"untuk":"Posyandu seruni 3 kel.arawa"},{"id":"k0137","idm":"opv1","tgl":"2026-09-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0138","idm":"dpt-hb-hib1","tgl":"2026-09-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0139","idm":"pcv1","tgl":"2026-09-24","jumlah":2,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0140","idm":"mr2","tgl":"2026-09-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0141","idm":"rotavirus1","tgl":"2026-09-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0142","idm":"ipv1","tgl":"2026-09-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0143","idm":"bcg2","tgl":"2026-09-25","jumlah":1,"untuk":"Posyandu dahlia 3 pabbaresseng"},{"id":"k0144","idm":"opv1","tgl":"2026-09-25","jumlah":1,"untuk":"Posyandu dahlia 3 pabbaresseng"},{"id":"k0145","idm":"rotavirus1","tgl":"2026-09-25","jumlah":1,"untuk":"Posyandu dahlia 3 pabbaresseng"},{"id":"k0146","idm":"td1","tgl":"2026-09-25","jumlah":1,"untuk":"Bias di sd 4 lainungan pabbaresseng"},{"id":"k0147","idm":"mr2","tgl":"2026-09-25","jumlah":1,"untuk":"Bias di sd 4 lainungan pabbaresseng"},{"id":"k0148","idm":"hpv2","tgl":"2026-09-25","jumlah":9,"untuk":"Bias di sd 4 lainungan pabbaresseng"},{"id":"k0149","idm":"bcg2","tgl":"2026-09-26","jumlah":1,"untuk":"Posyandu di puskesmas"},{"id":"k0150","idm":"opv1","tgl":"2026-09-26","jumlah":2,"untuk":"Posyandu di puskesmas"},{"id":"k0151","idm":"rotavirus1","tgl":"2026-09-26","jumlah":2,"untuk":"Posyandu di puskesmas"},{"id":"k0152","idm":"mr2","tgl":"2026-09-26","jumlah":1,"untuk":"Posyandu di puskesmas"},{"id":"k0153","idm":"hpv2","tgl":"2026-09-28","jumlah":29,"untuk":"Bias di sd 7 arawa dan sd 2 arawa"},{"id":"k0154","idm":"td1","tgl":"2026-09-28","jumlah":10,"untuk":"Bias di sd 7 arawa dan sd 2 arawa"},{"id":"k0155","idm":"mr2","tgl":"2026-09-28","jumlah":1,"untuk":"Bias di sd 7 arawa dan sd 2 arawa"},{"id":"k0156","idm":"hpv2","tgl":"2026-09-29","jumlah":13,"untuk":"Bias sd 4 arawa"},{"id":"k0157","idm":"td1","tgl":"2026-09-29","jumlah":6,"untuk":"Bias sd 4 arawa"},{"id":"k0158","idm":"mr2","tgl":"2026-09-29","jumlah":1,"untuk":"Bias sd 4 arawa"},{"id":"k0159","idm":"hpv2","tgl":"2026-10-01","jumlah":15,"untuk":"SMP Al Iman"},{"id":"k0160","idm":"hpv1","tgl":"2026-10-01","jumlah":18,"untuk":"SMP Al Iman"},{"id":"k0161","idm":"hpv1","tgl":"2026-10-03","jumlah":40,"untuk":"Bias hpv di smpn 1 watang pulu"},{"id":"k0162","idm":"hpv3","tgl":"2026-10-03","jumlah":52,"untuk":"Bias hpv di smpn 1 watang pulu"},{"id":"k0163","idm":"opv1","tgl":"2026-10-04","jumlah":1,"untuk":"Posyandu arawa"},{"id":"k0164","idm":"dpt-hb-hib1","tgl":"2026-10-04","jumlah":1,"untuk":"Posyandu arawa"},{"id":"k0165","idm":"mr2","tgl":"2026-10-04","jumlah":1,"untuk":"Posyandu arawa"},{"id":"k0166","idm":"bcg2","tgl":"2026-10-05","jumlah":1,"untuk":"Posyandu cempaka 3 dan 4 di buae"},{"id":"k0167","idm":"opv1","tgl":"2026-10-05","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4 di buae"},{"id":"k0168","idm":"dpt-hb-hib1","tgl":"2026-10-05","jumlah":1,"untuk":"Posyandu cempaka 3 dan 4 di buae"},{"id":"k0169","idm":"ipv1","tgl":"2026-10-05","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4 di buae"},{"id":"k0170","idm":"pcv1","tgl":"2026-10-05","jumlah":3,"untuk":"Posyandu cempaka 3 dan 4 di buae"},{"id":"k0171","idm":"mr2","tgl":"2026-10-05","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4 di buae"},{"id":"k0172","idm":"rotavirus1","tgl":"2026-10-05","jumlah":3,"untuk":"Posyandu cempaka 3 dan 4 di buae"},{"id":"k0173","idm":"hpv3","tgl":"2026-10-05","jumlah":1,"untuk":"Swiping di sd 2 arawa dam sd 10 arawa"},{"id":"k0174","idm":"td1","tgl":"2026-10-05","jumlah":1,"untuk":"Swiping di sd 2 arawa dam sd 10 arawa"},{"id":"k0175","idm":"dpt-hb-hib1","tgl":"2026-10-06","jumlah":1,"untuk":"Teratai 4"},{"id":"k0176","idm":"rotavirus1","tgl":"2026-10-06","jumlah":2,"untuk":"Teratai 4"},{"id":"k0177","idm":"pcv1","tgl":"2026-10-06","jumlah":1,"untuk":"Teratai 4"},{"id":"k0178","idm":"hpv3","tgl":"2026-10-06","jumlah":1,"untuk":"Swiping sd 3 arawa"},{"id":"k0179","idm":"td1","tgl":"2026-10-06","jumlah":1,"untuk":"Swiping sd 3 arawa"},{"id":"k0180","idm":"bcg2","tgl":"2026-10-07","jumlah":1,"untuk":"Posyandu bonsai 1 dan bonsai 2 carawali"},{"id":"k0181","idm":"opv2","tgl":"2026-10-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 carawali"},{"id":"k0182","idm":"dpt-hb-hib1","tgl":"2026-10-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 carawali"},{"id":"k0183","idm":"rotavirus1","tgl":"2026-10-07","jumlah":3,"untuk":"Posyandu bonsai 1 dan bonsai 2 carawali"},{"id":"k0184","idm":"pcv1","tgl":"2026-10-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 carawali"},{"id":"k0185","idm":"ipv1","tgl":"2026-10-07","jumlah":1,"untuk":"Posyandu bonsai 1 dan bonsai 2 carawali"},{"id":"k0186","idm":"mr2","tgl":"2026-10-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 carawali"},{"id":"k0187","idm":"hpv3","tgl":"2026-10-07","jumlah":1,"untuk":"Swipping di sd 1 ,2, 4 carawali"},{"id":"k0188","idm":"hpv3","tgl":"2026-10-08","jumlah":23,"untuk":"Kejar HPV SMP 2 Wt. Pulu"},{"id":"k0189","idm":"bcg2","tgl":"2026-10-09","jumlah":1,"untuk":"Posyandu kamboja 1 dan kamboja 2 ciro-ciroe"},{"id":"k0190","idm":"opv2","tgl":"2026-10-09","jumlah":2,"untuk":"Posyandu kamboja 1 dan kamboja 2 ciro-ciroe"},{"id":"k0191","idm":"rotavirus1","tgl":"2026-10-09","jumlah":1,"untuk":"Posyandu kamboja 1 dan kamboja 2 ciro-ciroe"},{"id":"k0192","idm":"mr2","tgl":"2026-10-09","jumlah":1,"untuk":"Posyandu kamboja 1 dan kamboja 2 ciro-ciroe"},{"id":"k0193","idm":"bcg2","tgl":"2026-10-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan dahlia 2 mattirotasi"},{"id":"k0194","idm":"opv2","tgl":"2026-10-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan dahlia 2 mattirotasi"},{"id":"k0195","idm":"dpt-hb-hib1","tgl":"2026-10-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan dahlia 2 mattirotasi"},{"id":"k0196","idm":"rotavirus1","tgl":"2026-10-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan dahlia 2 mattirotasi"},{"id":"k0197","idm":"ipv1","tgl":"2026-10-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan dahlia 2 mattirotasi"},{"id":"k0198","idm":"mr2","tgl":"2026-10-10","jumlah":1,"untuk":"Posyandu dahlia 1 dan dahlia 2 mattirotasi"},{"id":"k0199","idm":"td1","tgl":"2026-10-10","jumlah":1,"untuk":"Sd 3 lainungan di mattirotasi"},{"id":"k0200","idm":"hpv3","tgl":"2026-10-10","jumlah":1,"untuk":"Sd 3 lainungan di mattirotasi"},{"id":"k0201","idm":"bcg2","tgl":"2026-10-12","jumlah":1,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0202","idm":"opv2","tgl":"2026-10-12","jumlah":2,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0203","idm":"dpt-hb-hib1","tgl":"2026-10-12","jumlah":2,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0204","idm":"pcv1","tgl":"2026-10-12","jumlah":2,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0205","idm":"pcv2","tgl":"2026-10-12","jumlah":1,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0206","idm":"ipv1","tgl":"2026-10-12","jumlah":1,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0207","idm":"mr2","tgl":"2026-10-12","jumlah":1,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0208","idm":"rotavirus1","tgl":"2026-10-12","jumlah":3,"untuk":"Posyandu Melati 1 dan 2 lainungan"},{"id":"k0209","idm":"td1","tgl":"2026-10-12","jumlah":1,"untuk":"Swipping bias sd 1 dan sd 3 lainungan"},{"id":"k0210","idm":"hpv3","tgl":"2026-10-12","jumlah":5,"untuk":"Swipping bias sd 1 dan sd 3 lainungan"},{"id":"k0211","idm":"opv2","tgl":"2026-10-13","jumlah":2,"untuk":"Posyandu mawar 1 uluale"},{"id":"k0212","idm":"dpt-hb-hib1","tgl":"2026-10-13","jumlah":2,"untuk":"Posyandu mawar 1 uluale"},{"id":"k0213","idm":"rotavirus1","tgl":"2026-10-13","jumlah":3,"untuk":"Posyandu mawar 1 uluale"},{"id":"k0214","idm":"pcv2","tgl":"2026-10-13","jumlah":2,"untuk":"Posyandu mawar 1 uluale"},{"id":"k0215","idm":"ipv1","tgl":"2026-10-13","jumlah":2,"untuk":"Posyandu mawar 1 uluale"},{"id":"k0216","idm":"mr2","tgl":"2026-10-13","jumlah":1,"untuk":"Posyandu mawar 1 uluale"},{"id":"k0217","idm":"td1","tgl":"2026-10-13","jumlah":2,"untuk":"Swipping sd 5 arawa di uluale"},{"id":"k0218","idm":"hpv3","tgl":"2026-10-13","jumlah":7,"untuk":"Swipping sd 5 arawa di uluale"},{"id":"k0219","idm":"bcg2","tgl":"2026-10-14","jumlah":1,"untuk":"Posyandu mawar 2 uluale"},{"id":"k0220","idm":"opv2","tgl":"2026-10-14","jumlah":1,"untuk":"Posyandu mawar 2 uluale"},{"id":"k0221","idm":"dpt-hb-hib1","tgl":"2026-10-14","jumlah":1,"untuk":"Posyandu mawar 2 uluale"},{"id":"k0222","idm":"rotavirus1","tgl":"2026-10-14","jumlah":2,"untuk":"Posyandu mawar 2 uluale"},{"id":"k0223","idm":"pcv2","tgl":"2026-10-14","jumlah":3,"untuk":"Posyandu mawar 2 uluale"},{"id":"k0224","idm":"ipv1","tgl":"2026-10-14","jumlah":1,"untuk":"Posyandu mawar 2 uluale"},{"id":"k0225","idm":"mr2","tgl":"2026-10-14","jumlah":1,"untuk":"Posyandu mawar 2 uluale"},{"id":"k0226","idm":"td1","tgl":"2026-10-14","jumlah":1,"untuk":"SWIPPING DI SD 1 ARAWA"},{"id":"k0227","idm":"hpv3","tgl":"2026-10-14","jumlah":2,"untuk":"SWIPPING DI SD 1 ARAWA"},{"id":"k0228","idm":"bcg2","tgl":"2026-10-15","jumlah":1,"untuk":"Posy. seruni 1&2"},{"id":"k0229","idm":"opv2","tgl":"2026-10-15","jumlah":2,"untuk":"Posy. seruni 1&2"},{"id":"k0230","idm":"dpt-hb-hib1","tgl":"2026-10-15","jumlah":2,"untuk":"Posy. seruni 1&2"},{"id":"k0231","idm":"ipv1","tgl":"2026-10-15","jumlah":2,"untuk":"Posy. seruni 1&2"},{"id":"k0232","idm":"pcv2","tgl":"2026-10-15","jumlah":4,"untuk":"Posy. seruni 1&2"},{"id":"k0233","idm":"mr2","tgl":"2026-10-15","jumlah":1,"untuk":"Posy. seruni 1&2"},{"id":"k0234","idm":"rotavirus1","tgl":"2026-10-15","jumlah":3,"untuk":"Posy. seruni 1&2"},{"id":"k0235","idm":"td1","tgl":"2026-10-15","jumlah":1,"untuk":"Sweeping SD 4 arawa"},{"id":"k0236","idm":"hpv3","tgl":"2026-10-15","jumlah":6,"untuk":"Kejar HPV SMP ibrahim"},{"id":"k0237","idm":"opv2","tgl":"2026-10-16","jumlah":1,"untuk":"Posyandu teratai 3"},{"id":"k0238","idm":"ipv1","tgl":"2026-10-16","jumlah":1,"untuk":"Posyandu teratai 3"},{"id":"k0239","idm":"mr2","tgl":"2026-10-16","jumlah":1,"untuk":"Posyandu teratai 3"},{"id":"k0240","idm":"rotavirus1","tgl":"2026-10-16","jumlah":1,"untuk":"Posyandu teratai 3"},{"id":"k0241","idm":"opv2","tgl":"2026-10-17","jumlah":1,"untuk":"Posyandu asoka 3 dan 4 lawawoi"},{"id":"k0242","idm":"dpt-hb-hib1","tgl":"2026-10-17","jumlah":1,"untuk":"Posyandu asoka 3 dan 4 lawawoi"},{"id":"k0243","idm":"rotavirus3","tgl":"2026-10-17","jumlah":1,"untuk":"Posyandu asoka 3 dan 4 lawawoi"},{"id":"k0244","idm":"td1","tgl":"2026-10-17","jumlah":1,"untuk":"Swipping bias di sd 4 lawawoi dan sd 5 lawawoi"},{"id":"k0245","idm":"hpv3","tgl":"2026-10-17","jumlah":1,"untuk":"Swipping bias di sd 4 lawawoi dan sd 5 lawawoi"},{"id":"k0246","idm":"bcg2","tgl":"2026-10-17","jumlah":1,"untuk":"Posyandu teratai 1"},{"id":"k0247","idm":"opv2","tgl":"2026-10-17","jumlah":2,"untuk":"Posyandu teratai 1"},{"id":"k0248","idm":"dpt-hb-hib1","tgl":"2026-10-17","jumlah":1,"untuk":"Posyandu teratai 1"},{"id":"k0249","idm":"pcv2","tgl":"2026-10-17","jumlah":2,"untuk":"Posyandu teratai 1"},{"id":"k0250","idm":"mr2","tgl":"2026-10-17","jumlah":1,"untuk":"Posyandu teratai 1"},{"id":"k0251","idm":"rotavirus3","tgl":"2026-10-17","jumlah":2,"untuk":"Posyandu teratai 1"},{"id":"k0252","idm":"bcg2","tgl":"2026-10-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2 lawawoi"},{"id":"k0253","idm":"opv2","tgl":"2026-10-19","jumlah":3,"untuk":"Posyandu asoka 1 dan asoka 2 lawawoi"},{"id":"k0254","idm":"dpt-hb-hib1","tgl":"2026-10-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2 lawawoi"},{"id":"k0255","idm":"ipv1","tgl":"2026-10-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2 lawawoi"},{"id":"k0256","idm":"pcv2","tgl":"2026-10-19","jumlah":1,"untuk":"Posyandu asoka 1 dan asoka 2 lawawoi"},{"id":"k0257","idm":"mr2","tgl":"2026-10-19","jumlah":2,"untuk":"Posyandu asoka 1 dan asoka 2 lawawoi"},{"id":"k0258","idm":"rotavirus3","tgl":"2026-10-19","jumlah":2,"untuk":"Posyandu asoka 1 dan asoka 2 lawawoi"},{"id":"k0259","idm":"hpv3","tgl":"2026-10-19","jumlah":2,"untuk":"Swipping di sd 3 lawawoi dan sd 1 lawawoi"},{"id":"k0260","idm":"hpv3","tgl":"2026-10-20","jumlah":4,"untuk":"Swipping di sd 2 lawawoi"},{"id":"k0261","idm":"td1","tgl":"2026-10-20","jumlah":2,"untuk":"Swipping di sd 2 lawawoi"},{"id":"k0262","idm":"bcg2","tgl":"2026-10-20","jumlah":1,"untuk":"Posyandu Anggrek 1 dan anggrek 2"},{"id":"k0263","idm":"opv2","tgl":"2026-10-20","jumlah":2,"untuk":"Posyandu Anggrek 1 dan anggrek 2"},{"id":"k0264","idm":"dpt-hb-hib1","tgl":"2026-10-20","jumlah":1,"untuk":"Posyandu Anggrek 1 dan anggrek 2"},{"id":"k0265","idm":"ipv2","tgl":"2026-10-20","jumlah":1,"untuk":"Posyandu Anggrek 1 dan anggrek 2"},{"id":"k0266","idm":"mr2","tgl":"2026-10-20","jumlah":1,"untuk":"Posyandu Anggrek 1 dan anggrek 2"},{"id":"k0267","idm":"rotavirus3","tgl":"2026-10-20","jumlah":3,"untuk":"Posyandu Anggrek 1 dan anggrek 2"},{"id":"k0268","idm":"bcg2","tgl":"2026-10-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 1 buae"},{"id":"k0269","idm":"opv2","tgl":"2026-10-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 1 buae"},{"id":"k0270","idm":"dpt-hb-hib1","tgl":"2026-10-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 1 buae"},{"id":"k0271","idm":"ipv2","tgl":"2026-10-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 1 buae"},{"id":"k0272","idm":"pcv2","tgl":"2026-10-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 1 buae"},{"id":"k0273","idm":"mr2","tgl":"2026-10-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 1 buae"},{"id":"k0274","idm":"rotavirus3","tgl":"2026-10-21","jumlah":3,"untuk":"Posyandu cempaka 1 dan 1 buae"},{"id":"k0275","idm":"hpv3","tgl":"2026-10-21","jumlah":3,"untuk":"Swipping di SD 9 arawa"},{"id":"k0276","idm":"td1","tgl":"2026-10-21","jumlah":1,"untuk":"Swipping di SD 9 arawa"},{"id":"k0277","idm":"opv2","tgl":"2026-10-22","jumlah":1,"untuk":"Posyandu seruni 3"},{"id":"k0278","idm":"rotavirus3","tgl":"2026-10-22","jumlah":1,"untuk":"Posyandu seruni 3"},{"id":"k0279","idm":"opv2","tgl":"2026-10-23","jumlah":1,"untuk":"Posyandu teratai 2"},{"id":"k0280","idm":"dpt-hb-hib1","tgl":"2026-10-23","jumlah":1,"untuk":"Posyandu teratai 2"},{"id":"k0281","idm":"pcv2","tgl":"2026-10-23","jumlah":1,"untuk":"Posyandu teratai 2"},{"id":"k0282","idm":"mr2","tgl":"2026-10-23","jumlah":1,"untuk":"Posyandu teratai 2"},{"id":"k0283","idm":"rotavirus3","tgl":"2026-10-23","jumlah":1,"untuk":"Posyandu teratai 2"},{"id":"k0284","idm":"td1","tgl":"2026-10-23","jumlah":1,"untuk":"Swipping bias sd 7 arawa di kelurahan batulappa"},{"id":"k0285","idm":"hpv3","tgl":"2026-10-23","jumlah":2,"untuk":"Swipping bias sd 7 arawa di kelurahan batulappa"},{"id":"k0286","idm":"opv2","tgl":"2026-10-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0287","idm":"dpt-hb-hib1","tgl":"2026-10-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0288","idm":"mr2","tgl":"2026-10-24","jumlah":1,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0289","idm":"rotavirus3","tgl":"2026-10-24","jumlah":2,"untuk":"Posyandu anggrek 5 dan mawar 3"},{"id":"k0290","idm":"bcg2","tgl":"2026-10-26","jumlah":1,"untuk":"Posyandu di puskesmas"},{"id":"k0291","idm":"opv2","tgl":"2026-10-26","jumlah":5,"untuk":"Posyandu di puskesmas"},{"id":"k0292","idm":"ipv2","tgl":"2026-10-26","jumlah":1,"untuk":"Posyandu di puskesmas"},{"id":"k0293","idm":"pcv2","tgl":"2026-10-26","jumlah":5,"untuk":"Posyandu di puskesmas"},{"id":"k0294","idm":"mr2","tgl":"2026-10-26","jumlah":1,"untuk":"Posyandu di puskesmas"},{"id":"k0295","idm":"rotavirus3","tgl":"2026-10-26","jumlah":4,"untuk":"Posyandu di puskesmas"},{"id":"k0296","idm":"opv2","tgl":"2026-10-06","jumlah":2,"untuk":"Posyandu Teratai 4"},{"id":"k0297","idm":"mr2","tgl":"2026-10-06","jumlah":1,"untuk":"Posyandu Teratai 4"},{"id":"k0298","idm":"dpt-hb-hib3","tgl":"2026-10-26","jumlah":2,"untuk":"Posyandu di Puskesmas Lawawoi"},{"id":"k0299","idm":"hpv3","tgl":"2026-10-30","jumlah":14,"untuk":"Sweeping kejar HPV di SMP 1 wt.pulu"},{"id":"k0300","idm":"hpv3","tgl":"2026-11-02","jumlah":3,"untuk":"Imunisasi kejar HPV di Ponpes Zaadul Maaad kelurahan Batulappa"},{"id":"k0301","idm":"hpv3","tgl":"2026-11-03","jumlah":22,"untuk":"Imunisasi kejar HPV tahfidz Ma'had khairatun hisan & PPTQ Nurul Asykar"},{"id":"k0302","idm":"bcg2","tgl":"2026-11-04","jumlah":1,"untuk":"Posyandu cempaka 3 dan 4"},{"id":"k0303","idm":"opv2","tgl":"2026-11-04","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4"},{"id":"k0304","idm":"dpt-hb-hib2","tgl":"2026-11-04","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4"},{"id":"k0305","idm":"pcv2","tgl":"2026-11-04","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4"},{"id":"k0306","idm":"mr2","tgl":"2026-11-04","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4"},{"id":"k0307","idm":"rotavirus3","tgl":"2026-11-04","jumlah":2,"untuk":"Posyandu cempaka 3 dan 4"},{"id":"k0308","idm":"hpv3","tgl":"2026-11-05","jumlah":13,"untuk":"Imunisasi kejar HPV di SMP Aliman uluale"},{"id":"k0309","idm":"bcg2","tgl":"2026-11-06","jumlah":1,"untuk":"Posyandu teratai 4 batu lappa"},{"id":"k0310","idm":"opv2","tgl":"2026-11-06","jumlah":2,"untuk":"Posyandu teratai 4 batu lappa"},{"id":"k0311","idm":"dpt-hb-hib2","tgl":"2026-11-06","jumlah":1,"untuk":"Posyandu teratai 4 batu lappa"},{"id":"k0312","idm":"rotavirus3","tgl":"2026-11-06","jumlah":1,"untuk":"Posyandu teratai 4 batu lappa"},{"id":"k0313","idm":"pcv2","tgl":"2026-11-06","jumlah":2,"untuk":"Posyandu teratai 4 batu lappa"},{"id":"k0314","idm":"mr2","tgl":"2026-11-06","jumlah":1,"untuk":"Posyandu teratai 4 batu lappa"},{"id":"k0315","idm":"bcg2","tgl":"2026-11-07","jumlah":1,"untuk":"Posyandu bonsai 1 dan bonsai 2 desa carawali"},{"id":"k0316","idm":"opv2","tgl":"2026-11-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 desa carawali"},{"id":"k0317","idm":"ipv2","tgl":"2026-11-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 desa carawali"},{"id":"k0318","idm":"pcv2","tgl":"2026-11-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 desa carawali"},{"id":"k0319","idm":"mr2","tgl":"2026-11-07","jumlah":2,"untuk":"Posyandu bonsai 1 dan bonsai 2 desa carawali"},{"id":"k0320","idm":"rotavirus3","tgl":"2026-11-07","jumlah":3,"untuk":"Posyandu bonsai 1 dan bonsai 2 desa carawali"},{"id":"k0321","idm":"dpt-hb-hib3","tgl":"2026-11-07","jumlah":1,"untuk":"Posyandu bonsai 1 dan bonsai 2 desa carawali"},{"id":"k0322","idm":"bcg2","tgl":"2026-11-09","jumlah":1,"untuk":"Posyandu kamboja 1 dan kamboja 2"},{"id":"k0323","idm":"opv2","tgl":"2026-11-09","jumlah":2,"untuk":"Posyandu kamboja 1 dan kamboja 2"},{"id":"k0324","idm":"mr2","tgl":"2026-11-09","jumlah":1,"untuk":"Posyandu kamboja 1 dan kamboja 2"},{"id":"k0325","idm":"rotavirus4","tgl":"2026-11-09","jumlah":2,"untuk":"Posyandu kamboja 1 dan kamboja 2"},{"id":"k0326","idm":"opv2","tgl":"2026-11-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2 di mattirotasi"},{"id":"k0327","idm":"dpt-hb-hib2","tgl":"2026-11-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2 di mattirotasi"},{"id":"k0328","idm":"pcv2","tgl":"2026-11-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2 di mattirotasi"},{"id":"k0329","idm":"ipv2","tgl":"2026-11-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2 di mattirotasi"},{"id":"k0330","idm":"mr2","tgl":"2026-11-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2 di mattirotasi"},{"id":"k0331","idm":"rotavirus4","tgl":"2026-11-10","jumlah":2,"untuk":"Posyandu dahlia 1 dan 2 di mattirotasi"},{"id":"k0332","idm":"bcg2","tgl":"2026-11-11","jumlah":1,"untuk":"Posyandu melati 1 dan 2"},{"id":"k0333","idm":"opv2","tgl":"2026-11-11","jumlah":3,"untuk":"Posyandu melati 1 dan 2"},{"id":"k0334","idm":"dpt-hb-hib2","tgl":"2026-11-11","jumlah":1,"untuk":"Posyandu melati 1 dan 2"},{"id":"k0335","idm":"pcv2","tgl":"2026-11-11","jumlah":2,"untuk":"Posyandu melati 1 dan 2"},{"id":"k0336","idm":"ipv2","tgl":"2026-11-11","jumlah":2,"untuk":"Posyandu melati 1 dan 2"},{"id":"k0337","idm":"mr2","tgl":"2026-11-11","jumlah":1,"untuk":"Posyandu melati 1 dan 2"},{"id":"k0338","idm":"rotavirus4","tgl":"2026-11-11","jumlah":3,"untuk":"Posyandu melati 1 dan 2"},{"id":"k0339","idm":"bcg2","tgl":"2026-11-12","jumlah":1,"untuk":"Posyandu angrek 3 toddang bojo kel.bangkai"},{"id":"k0340","idm":"dpt-hb-hib2","tgl":"2026-11-12","jumlah":1,"untuk":"Posyandu angrek 3 toddang bojo kel.bangkai"},{"id":"k0341","idm":"opv2","tgl":"2026-11-12","jumlah":1,"untuk":"Posyandu angrek 3 toddang bojo kel.bangkai"},{"id":"k0342","idm":"mr2","tgl":"2026-11-12","jumlah":1,"untuk":"Posyandu angrek 3 toddang bojo kel.bangkai"},{"id":"k0343","idm":"rotavirus4","tgl":"2026-11-12","jumlah":1,"untuk":"Posyandu angrek 3 toddang bojo kel.bangkai"},{"id":"k0344","idm":"bcg2","tgl":"2026-11-13","jumlah":1,"untuk":"Posyandu mawar 1 di uluale"},{"id":"k0345","idm":"opv2","tgl":"2026-11-13","jumlah":2,"untuk":"Posyandu mawar 1 di uluale"},{"id":"k0346","idm":"dpt-hb-hib2","tgl":"2026-11-13","jumlah":1,"untuk":"Posyandu mawar 1 di uluale"},{"id":"k0347","idm":"pcv2","tgl":"2026-11-13","jumlah":2,"untuk":"Posyandu mawar 1 di uluale"},{"id":"k0348","idm":"rotavirus4","tgl":"2026-11-13","jumlah":2,"untuk":"Posyandu mawar 1 di uluale"},{"id":"k0349","idm":"bcg2","tgl":"2026-11-14","jumlah":1,"untuk":"Posyandu mawar 2 kelurahan uluale"},{"id":"k0350","idm":"opv2","tgl":"2026-11-14","jumlah":2,"untuk":"Posyandu mawar 2 kelurahan uluale"},{"id":"k0351","idm":"dpt-hb-hib2","tgl":"2026-11-14","jumlah":1,"untuk":"Posyandu mawar 2 kelurahan uluale"},{"id":"k0352","idm":"pcv2","tgl":"2026-11-14","jumlah":1,"untuk":"Posyandu mawar 2 kelurahan uluale"},{"id":"k0353","idm":"ipv2","tgl":"2026-11-14","jumlah":1,"untuk":"Posyandu mawar 2 kelurahan uluale"},{"id":"k0354","idm":"mr2","tgl":"2026-11-14","jumlah":1,"untuk":"Posyandu mawar 2 kelurahan uluale"},{"id":"k0355","idm":"rotavirus4","tgl":"2026-11-14","jumlah":1,"untuk":"Posyandu mawar 2 kelurahan uluale"},{"id":"k0356","idm":"bcg2","tgl":"2026-11-16","jumlah":2,"untuk":"Posyandu seruni 1&2 arawa dan teratai  3 batulappa"},{"id":"k0357","idm":"opv2","tgl":"2026-11-16","jumlah":3,"untuk":"Posyandu seruni 1&2 arawa dan teratai  3 batulappa"},{"id":"k0358","idm":"dpt-hb-hib2","tgl":"2026-11-16","jumlah":2,"untuk":"Posyandu seruni 1&2 arawa dan teratai  3 batulappa"},{"id":"k0359","idm":"pcv2","tgl":"2026-11-16","jumlah":3,"untuk":"Posyandu seruni 1&2 arawa dan teratai  3 batulappa"},{"id":"k0360","idm":"ipv2","tgl":"2026-11-16","jumlah":3,"untuk":"Posyandu seruni 1&2 arawa dan teratai  3 batulappa"},{"id":"k0361","idm":"mr2","tgl":"2026-11-16","jumlah":2,"untuk":"Posyandu seruni 1&2 arawa dan teratai  3 batulappa"},{"id":"k0362","idm":"rotavirus4","tgl":"2026-11-16","jumlah":3,"untuk":"Posyandu seruni 1&2 arawa dan teratai  3 batulappa"},{"id":"k0363","idm":"bcg2","tgl":"2026-11-17","jumlah":1,"untuk":"Posyandu teratai 1 batu lappa"},{"id":"k0364","idm":"opv2","tgl":"2026-11-17","jumlah":2,"untuk":"Posyandu teratai 1 batu lappa"},{"id":"k0365","idm":"dpt-hb-hib2","tgl":"2026-11-17","jumlah":1,"untuk":"Posyandu teratai 1 batu lappa"},{"id":"k0366","idm":"mr2","tgl":"2026-11-17","jumlah":1,"untuk":"Posyandu teratai 1 batu lappa"},{"id":"k0367","idm":"rotavirus6","tgl":"2026-11-17","jumlah":1,"untuk":"Posyandu teratai 1 batu lappa"},{"id":"k0368","idm":"bcg2","tgl":"2026-11-18","jumlah":1,"untuk":"Posyandu asoka 3 dan asoka 4"},{"id":"k0369","idm":"opv2","tgl":"2026-11-18","jumlah":2,"untuk":"Posyandu asoka 3 dan asoka 4"},{"id":"k0370","idm":"pcv2","tgl":"2026-11-18","jumlah":1,"untuk":"Posyandu asoka 3 dan asoka 4"},{"id":"k0371","idm":"ipv2","tgl":"2026-11-18","jumlah":1,"untuk":"Posyandu asoka 3 dan asoka 4"},{"id":"k0372","idm":"rotavirus4","tgl":"2026-11-18","jumlah":2,"untuk":"Posyandu asoka 3 dan asoka 4"},{"id":"k0373","idm":"bcg2","tgl":"2026-11-19","jumlah":1,"untuk":"Posyandu asoka 1 & 2"},{"id":"k0374","idm":"opv2","tgl":"2026-11-19","jumlah":3,"untuk":"Posyandu asoka 1 & 2"},{"id":"k0375","idm":"dpt-hb-hib3","tgl":"2026-11-19","jumlah":2,"untuk":"Posyandu asoka 1 & 2"},{"id":"k0376","idm":"ipv2","tgl":"2026-11-19","jumlah":2,"untuk":"Posyandu asoka 1 & 2"},{"id":"k0377","idm":"pcv2","tgl":"2026-11-19","jumlah":1,"untuk":"Posyandu asoka 1 & 2"},{"id":"k0378","idm":"mr2","tgl":"2026-11-19","jumlah":1,"untuk":"Posyandu asoka 1 & 2"},{"id":"k0379","idm":"rotavirus4","tgl":"2026-11-19","jumlah":2,"untuk":"Posyandu asoka 1 & 2"},{"id":"k0380","idm":"bcg2","tgl":"2026-11-20","jumlah":1,"untuk":"Posyandu anggrek 1 & 2"},{"id":"k0381","idm":"opv2","tgl":"2026-11-20","jumlah":2,"untuk":"Posyandu anggrek 1 & 2"},{"id":"k0382","idm":"dpt-hb-hib3","tgl":"2026-11-20","jumlah":1,"untuk":"Posyandu anggrek 1 & 2"},{"id":"k0383","idm":"ipv2","tgl":"2026-11-20","jumlah":1,"untuk":"Posyandu anggrek 1 & 2"},{"id":"k0384","idm":"pcv2","tgl":"2026-11-20","jumlah":2,"untuk":"Posyandu anggrek 1 & 2"},{"id":"k0385","idm":"mr2","tgl":"2026-11-20","jumlah":1,"untuk":"Posyandu anggrek 1 & 2"},{"id":"k0386","idm":"rotavirus4","tgl":"2026-11-20","jumlah":2,"untuk":"Posyandu anggrek 1 & 2"},{"id":"k0387","idm":"bcg2","tgl":"2026-11-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2"},{"id":"k0388","idm":"opv2","tgl":"2026-11-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 2"},{"id":"k0389","idm":"dpt-hb-hib3","tgl":"2026-11-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2"},{"id":"k0390","idm":"ipv2","tgl":"2026-11-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2"},{"id":"k0391","idm":"pcv2","tgl":"2026-11-21","jumlah":2,"untuk":"Posyandu cempaka 1 dan 2"},{"id":"k0392","idm":"mr2","tgl":"2026-11-21","jumlah":1,"untuk":"Posyandu cempaka 1 dan 2"},{"id":"k0393","idm":"rotavirus4","tgl":"2026-11-21","jumlah":3,"untuk":"Posyandu cempaka 1 dan 2"},{"id":"k0394","idm":"bcg2","tgl":"2026-11-23","jumlah":1,"untuk":"Posyandu teratai 2 batulappa dan seruni 3 arawa"},{"id":"k0395","idm":"opv2","tgl":"2026-11-23","jumlah":2,"untuk":"Posyandu teratai 2 batulappa dan seruni 3 arawa"},{"id":"k0396","idm":"dpt-hb-hib3","tgl":"2026-11-23","jumlah":2,"untuk":"Posyandu teratai 2 batulappa dan seruni 3 arawa"},{"id":"k0397","idm":"pcv2","tgl":"2026-11-23","jumlah":2,"untuk":"Posyandu teratai 2 batulappa dan seruni 3 arawa"},{"id":"k0398","idm":"mr2","tgl":"2026-11-23","jumlah":2,"untuk":"Posyandu teratai 2 batulappa dan seruni 3 arawa"},{"id":"k0399","idm":"rotavirus4","tgl":"2026-11-23","jumlah":2,"untuk":"Posyandu teratai 2 batulappa dan seruni 3 arawa"},{"id":"k0400","idm":"pcv2","tgl":"2026-11-24","jumlah":1,"untuk":"Posyandu Mawar 3 dan Anggrek 5"},{"id":"k0401","idm":"mr3","tgl":"2026-11-24","jumlah":1,"untuk":"Posyandu Mawar 3 dan Anggrek 5"},{"id":"k0402","idm":"rotavirus5","tgl":"2026-11-24","jumlah":1,"untuk":"Posyandu Mawar 3 dan Anggrek 5"},{"id":"k0403","idm":"bcg2","tgl":"2026-11-25","jumlah":1,"untuk":"Posyandu dahlia 3 pabbaresseng"},{"id":"k0404","idm":"opv2","tgl":"2026-11-25","jumlah":1,"untuk":"Posyandu dahlia 3 pabbaresseng"},{"id":"k0405","idm":"rotavirus6","tgl":"2026-11-25","jumlah":1,"untuk":"Posyandu dahlia 3 pabbaresseng"},{"id":"k0406","idm":"bcg2","tgl":"2026-11-26","jumlah":1,"untuk":"Posyandu di Puskesmas"},{"id":"k0407","idm":"opv2","tgl":"2026-11-26","jumlah":3,"untuk":"Posyandu di Puskesmas"},{"id":"k0408","idm":"dpt-hb-hib2","tgl":"2026-11-26","jumlah":1,"untuk":"Posyandu di Puskesmas"},{"id":"k0409","idm":"pcv2","tgl":"2026-11-26","jumlah":3,"untuk":"Posyandu di Puskesmas"},{"id":"k0410","idm":"mr3","tgl":"2026-11-26","jumlah":1,"untuk":"Posyandu di Puskesmas"},{"id":"k0411","idm":"rotavirus5","tgl":"2026-11-26","jumlah":2,"untuk":"Posyandu di Puskesmas"},{"id":"k0412","idm":"hpv3","tgl":"2026-11-27","jumlah":12,"untuk":"Sweping Bias"},{"id":"k0413","idm":"hb01","tgl":"2026-11-27","jumlah":15,"untuk":"Imunisasi rutin"},{"id":"k0414","idm":"hb02","tgl":"2026-11-27","jumlah":10,"untuk":"Imunisasi rutin"}]};
+const K='imunstok.v1',$=s=>document.querySelector(s);
+let db;try{db=JSON.parse(localStorage.getItem(K))}catch(e){}
+if(!db||!db.masuk)db=JSON.parse(JSON.stringify(SEED));
+const save=()=>localStorage.setItem(K,JSON.stringify(db));
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const n=x=>Number(x).toLocaleString('id-ID');
+const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
+const BL=['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
+const fd=s=>{const[y,m,d]=s.split('-');return `${+d} ${BL[m-1]} ${y}`};
+const dl=s=>Math.round((new Date(s)-new Date(today()))/864e5);
+const byExp=(a,b)=>a.exp.localeCompare(b.exp);
+const uid=p=>p+Date.now().toString(36)+Math.random().toString(36).slice(2,5);
+const toast=t=>{const e=$('#toast');e.textContent=t;e.style.opacity=1;setTimeout(()=>e.style.opacity=0,2000)};
+// Stok selalu dihitung dari transaksi: Masuk - Keluar (tidak ada angka stok tersimpan terpisah)
+const CK='imunstok.cfg',QK='imunstok.q';
+let cfg=JSON.parse(localStorage.getItem(CK)||'{}'),Q=JSON.parse(localStorage.getItem(QK)||'[]'),busy=0,st='',tm;
+function setSt(s){if(s!==undefined)st=s;const e=$('#st');if(e)e.textContent=st;const h=$('#pend');if(h)h.textContent=Q.length&&cfg.url?Q.length+' belum terkirim':''}
+const saveQ=()=>{localStorage.setItem(QK,JSON.stringify(Q));setSt()};
+const op=o=>{if(!cfg.url)return;Q.push(o);saveQ();clearTimeout(tm);tm=setTimeout(sync,300)};
+async function sync(){if(!cfg.url||busy)return;busy=1;let ok=0;setSt('Menyinkronkan…');
+try{const sent=Q.slice(),r=await(await fetch(cfg.url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({token:cfg.tok,ops:sent})})).json();
+if(!r.ok)throw new Error(r.err);
+Q=Q.slice(sent.length);saveQ();ok=1;
+if(!r.data.master.length)setSt('Spreadsheet masih kosong; data di perangkat tidak diganti.');
+else{if(!Q.length){db=r.data;save()}setSt('Tersinkron '+new Date().toLocaleTimeString('id-ID'))}
+if(sent.some((o,i)=>r.res[i]!=='ok'))alert('Sebagian catatan ditolak karena ID sudah dipakai perangkat lain. Data diganti dengan versi spreadsheet; input ulang bila perlu.');
+if(view==='beranda'||view==='stok')render();else rk()}
+catch(e){setSt('Belum tersambung ('+e.message+'). Data aman di perangkat dan akan dikirim nanti.')}
+finally{busy=0}if(ok&&Q.length)sync()}
+function saveCfg(){cfg={url:$('#su').value.trim(),tok:$('#sk').value.trim()};localStorage.setItem(CK,JSON.stringify(cfg));sync()}
+const batches=()=>{const u={};db.keluar.forEach(k=>u[k.idm]=(u[k.idm]||0)+k.jumlah);return db.masuk.map(m=>({...m,sisa:m.jumlah-(u[m.id]||0)}))};
+const stokV=()=>{const b=batches();return db.master.map(v=>{const bs=b.filter(x=>x.nama===v.nama);return{...v,bs,total:bs.reduce((a,x)=>a+x.sisa,0)}})};
+const opts=a=>a.map(x=>`<option>${esc(x)}</option>`).join('');
+const TT={beranda:'Beranda',stok:'Stok Vaksin',kartu:'Kartu Stok',masuk:'Catat Vaksin Masuk',keluar:'Catat Vaksin Keluar'};
+let view='beranda';
+function go(v){view=v;render()}
+function render(){$('#sub').textContent=TT[view];$('#app').innerHTML=({beranda,stok,masuk,keluar,kartu})[view]();
+document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('on',a.dataset.v===view));document.body.classList.toggle('wide',view==='kartu');scrollTo(0,0)}
+
+function beranda(){
+const b=batches().filter(x=>x.sisa>0),sv=stokV(),t=today(),ym=t.slice(0,7);
+const tot=b.reduce((a,x)=>a+x.sisa,0),dos=b.reduce((a,x)=>a+x.sisa*x.dosis,0);
+const mk=db.masuk.filter(m=>m.tgl.startsWith(ym)&&m.sumber!=='Stok Awal').reduce((a,m)=>a+m.jumlah,0);
+const kl=db.keluar.filter(k=>k.tgl.startsWith(ym)).reduce((a,k)=>a+k.jumlah,0);
+const fefo=b.slice().sort(byExp).slice(0,5),low=sv.filter(v=>v.total<v.min);
+const fe=x=>{const d=dl(x.exp),c=d<=90?'r':d<=270?'a':'';return `<div class="card row"><div><b>${esc(x.nama)}</b> <span class="mu">${esc(x.id)} • ${esc(x.batch)}</span><div class="mu">Exp ${fd(x.exp)} • Sisa ${n(x.sisa)} ${x.satuan}</div></div><span class="pill ${c}">${d<=0?'Kadaluarsa':n(d)+' hari'}</span></div>`};
+return `<div class="hero"><div class="mu">Total Stok Aktif</div><div class="big">${n(tot)} <small>vial/tube</small></div><div class="mu">≈ ${n(dos)} dosis • ${b.length} batch aktif • ${sv.filter(v=>v.total>0).length} jenis vaksin</div></div>
+<div class="grid2"><div class="card"><div class="mu">Masuk bulan ini</div><div class="num g">+${n(mk)}</div><div class="mu">tidak termasuk stok awal</div></div><div class="card"><div class="mu">Keluar bulan ini</div><div class="num">-${n(kl)}</div><div class="mu">vial/tube terpakai</div></div></div>
+<div class="grid2"><button class="btn pr" onclick="go('masuk')">＋ Catat Masuk</button><button class="btn" onclick="go('keluar')">－ Catat Keluar</button></div>
+<h2>Peringatan Kadaluarsa (FEFO)</h2>${fefo.map(fe).join('')||'<div class="card mu">Belum ada stok aktif.</div>'}
+${low.length?`<h2>Di Bawah Batas Minimum</h2>`+low.map(v=>`<div class="card row"><div><b>${esc(v.nama)}</b><div class="mu">Minimum ${v.min}</div></div><span class="pill r">Sisa ${n(v.total)}</span></div>`).join(''):''}
+<h2>Sinkronisasi Spreadsheet</h2><div class="card"><label>URL Web App<input id="su" value="${esc(cfg.url||'')}" placeholder="https://script.google.com/macros/s/.../exec"></label><label>Kode rahasia<input id="sk" type="password" value="${esc(cfg.tok||'')}"></label><button class="btn pr" onclick="saveCfg()">Simpan &amp; Sinkronkan</button><div class="mu" id="st" style="margin-top:8px">${esc(st)}</div></div>
+<h2>Data</h2><div class="card"><div class="mu" style="margin-bottom:10px">Cadangan lokal. Saat sinkronisasi aktif, data utama ada di spreadsheet.</div>
+<div class="grid2"><button class="btn" onclick="backup()">Cadangkan (JSON)</button><button class="btn" onclick="$('#rf').click()">Pulihkan</button><button class="btn" onclick="exportCsv()">Ekspor CSV</button><button class="btn" onclick="resetData()">Kembali ke data awal</button></div>
+<input type="file" id="rf" accept=".json" hidden onchange="restore(this.files[0])"></div>`}
+
+function stok(){const sel=`<div class="card mu">Akhir bulan: isi kolom <b>Fisik</b> di tiap batch untuk mencocokkan dengan stok sebenarnya. Kalau ada selisih, perbaiki lewat <b>Ubah batch</b> di riwayat Keluar.</div>`;
+return sel+stokV().map(v=>{const low=v.total<v.min,a=v.bs.slice().sort(byExp);
+return `<details class="card"><summary class="row"><div><b>${esc(v.nama)}</b><div class="mu">Minimum ${v.min} • ${a.filter(x=>x.sisa>0).length} batch aktif</div></div><div style="text-align:right"><div class="num">${n(v.total)}</div><span class="pill ${low?'r':'g'}">${low?'Menipis':'Aman'}</span></div></summary>
+<div class="bar"><i style="width:${Math.min(100,v.min?v.total/v.min*100:100)}%"></i></div>
+${a.map(x=>`<div class="row2" style="align-items:center;${x.sisa?'':'opacity:.55'}"><span><b style="text-decoration:underline" onclick="openKartu('${esc(x.nama)}','${x.id}')">${esc(x.id)}</b> ${esc(x.batch)}<div class="mu">${esc(x.merk)} • exp ${fd(x.exp)} • sisa ${n(x.sisa)} ${x.satuan}</div></span><span style="text-align:right"><input type="number" min="0" inputmode="numeric" placeholder="Fisik" data-s="${x.sisa}" oninput="selisih(this)" style="width:84px;margin:0;min-height:36px"><div class="mu"></div></span></div>`).join('')}</details>`}).join('')}
+function selisih(el){const d=el.value===''?null:+el.value-el.dataset.s,o=el.nextElementSibling;o.textContent=d===null?'':d===0?'Cocok':(d>0?'+':'')+d+' selisih';o.style.color=d?'#ba1a1a':'#006947'}
+const nid=nama=>{const p=nama.toLowerCase(),r=new RegExp('^'+p+'(\\d+)$');return p+(Math.max(0,...db.masuk.map(m=>(r.exec(m.id)||[0,0])[1]*1))+1)};
+const hd=()=>`<div class="row"><b>Vaksin</b><button type="button" class="del" onclick="this.closest('.ln').remove()">Hapus baris</button></div><label>Vaksin<select name="v" class="kv" onchange="fillB(this)">${opts(db.master.map(v=>v.nama))}</select></label>`;
+const lnM=()=>`<div class="card ln">${hd().replace(' class="kv" onchange="fillB(this)"','')}
+<div class="grid2"><label>Merk<input name="merk" required></label><label>No. batch<input name="batch" required></label></div>
+<div class="grid2"><label>Kadaluarsa<input type="date" name="exp" required></label><label>Jumlah<input type="number" name="j" min="1" step="1" inputmode="numeric" required></label></div>
+<div class="grid2"><label>Dosis per vial<input type="number" name="dosis" min="1" value="10" required></label><label>Satuan<select name="sat"><option>vial</option><option>tube</option></select></label></div></div>`;
+const lnK=()=>`<div class="card ln">${hd()}<label>Batch / ID masuk<select name="b" class="kb"></select></label>
+<label>Jumlah (vial/tube)<input type="number" name="j" min="1" step="1" inputmode="numeric" required></label></div>`;
+function addLine(){$('#lines').insertAdjacentHTML('beforeend',view==='masuk'?lnM():lnK());if(view==='keluar')fillB($('#lines .ln:last-child .kv'))}
+
+function masuk(){
+const r=db.masuk.map((m,i)=>[m,i]).sort((a,b)=>b[0].tgl.localeCompare(a[0].tgl)||b[1]-a[1]).slice(0,20).map(x=>x[0]);
+const used=new Set(db.keluar.map(k=>k.idm));
+return `<form onsubmit="return addMasuk(event)"><div class="card"><label>Tanggal masuk<input type="date" name="tgl" value="${today()}" required></label>
+<label>Sumber<select name="src"><option>Dinkes</option><option>Stok Awal</option><option>Lainnya</option></select></label>
+<div class="mu">ID masuk dibuat otomatis per baris (mis. bcg3, opv4).</div></div>
+<div id="lines">${lnM()}</div><button type="button" class="btn" style="margin-bottom:10px" onclick="addLine()">＋ Tambah Vaksin</button><button class="btn pr">Simpan Semua</button></form>
+<h2>Riwayat Masuk Terakhir</h2>${r.map(m=>`<div class="card row"><div><b>${esc(m.nama)}</b> <span class="mu">${esc(m.id)} • ${esc(m.batch)}</span><div class="mu">${fd(m.tgl)} • ${esc(m.sumber)} • exp ${fd(m.exp)}</div></div><div style="text-align:right"><b>+${n(m.jumlah)}</b>${used.has(m.id)?'':`<br><button class="del" onclick="delMasuk('${m.id}')">Hapus</button>`}</div></div>`).join('')}`}
+
+function addMasuk(e){e.preventDefault();const F=e.target.elements,tg=F.tgl.value,src=F.src.value,L=[...e.target.querySelectorAll('.ln')],rows=[];
+if(!L.length)return alert('Tambahkan minimal satu vaksin'),false;
+for(const [i,l] of L.entries()){const g=k=>l.querySelector(`[name=${k}]`).value,j=+g('j');
+if(!(j>0)||j%1)return alert(`Baris ${i+1}: jumlah harus bilangan bulat lebih dari 0`),false;
+if(g('exp')<=tg)return alert(`Baris ${i+1}: kadaluarsa harus setelah tanggal masuk`),false;
+rows.push({tgl:tg,nama:g('v'),merk:g('merk').trim(),batch:g('batch').trim().toUpperCase(),exp:g('exp'),dosis:+g('dosis'),satuan:g('sat'),jumlah:j,sumber:src})}
+const ids=[];rows.forEach(r=>{const x={id:nid(r.nama),...r};db.masuk.push(x);op({t:'addM',r:x});ids.push(x.id)});
+save();toast('Tersimpan: '+ids.join(', '));render();return false}
+function delMasuk(id){if(confirm('Hapus catatan masuk ini?')){db.masuk=db.masuk.filter(m=>m.id!==id);op({t:'delM',id});save();render()}}
+
+let ek=null;
+function keluar(){setTimeout(()=>document.querySelectorAll('.kv').forEach(fillB));
+const us=[...new Set(db.keluar.slice(-150).map(k=>k.untuk))];
+return `<form onsubmit="return addKeluar(event)"><div class="card"><label>Tanggal keluar<input type="date" name="tgl" value="${today()}" required onchange="document.querySelectorAll('.kv').forEach(fillB)"></label>
+<label>Peruntukan<input name="u" list="ul" required placeholder="mis. Posyandu Mawar 1 &amp; 2"></label>
+<datalist id="ul">${us.map(u=>`<option value="${esc(u)}">`).join('')}</datalist></div>
+<div id="lines">${lnK()}</div><button type="button" class="btn" style="margin-bottom:10px" onclick="addLine()">＋ Tambah Vaksin</button><button class="btn pr">Simpan Semua</button></form>
+<h2>Riwayat Keluar</h2><input id="q" placeholder="Cari vaksin, ID, batch, atau peruntukan" oninput="rk()" style="margin-bottom:10px"><div id="rk">${riw('')}</div>`}
+function rk(){const e=$('#rk');if(e)e.innerHTML=riw($('#q').value)}
+function riw(q){q=(q||'').toLowerCase();const ml=Object.fromEntries(db.masuk.map(m=>[m.id,m]));
+return db.keluar.map((k,i)=>[k,i]).filter(([k])=>{const m=ml[k.idm]||{};return !q||(m.nama+' '+k.idm+' '+m.batch+' '+k.untuk).toLowerCase().includes(q)})
+.sort((a,b)=>b[0].tgl.localeCompare(a[0].tgl)||b[1]-a[1]).slice(0,60).map(([k])=>{const m=ml[k.idm]||{};
+if(ek===k.id){const bs=batches().filter(x=>x.nama===m.nama).sort(byExp);
+return `<div class="card"><b>${esc(m.nama)}</b> • ${fd(k.tgl)} • ${esc(k.untuk)}<div class="mu">Tercatat: ${esc(k.idm)} • ${n(k.jumlah)}</div>
+<label style="margin-top:8px">Pindahkan ke batch<select id="ekb">${bs.map(x=>`<option value="${x.id}"${x.id===k.idm?' selected':''}>${esc(x.id)} • ${esc(x.batch)} • sisa ${n(x.sisa)} • exp ${fd(x.exp)}</option>`).join('')}</select></label>
+<label>Jumlah yang dipindah (maks ${k.jumlah})<input id="ekj" type="number" min="1" max="${k.jumlah}" value="${k.jumlah}"></label>
+<div class="grid2"><button class="btn pr" onclick="saveEk('${k.id}')">Simpan</button><button class="btn" onclick="ek=null;rk()">Batal</button></div></div>`}
+return `<div class="card row"><div><b>${esc(m.nama)}</b> <span class="mu">${esc(k.idm)} • ${esc(m.batch)}</span><div class="mu">${fd(k.tgl)} • ${esc(k.untuk)}</div></div><div style="text-align:right"><b>-${n(k.jumlah)}</b><br><button class="del" onclick="ek='${k.id}';rk()">Ubah batch</button><button class="del" onclick="delKeluar('${k.id}')">Hapus</button></div></div>`}).join('')||'<div class="card mu">Tidak ada catatan.</div>'}
+function saveEk(id){const k=db.keluar.find(x=>x.id===id),t=batches().find(x=>x.id===$('#ekb').value),j=+$('#ekj').value;
+if(!t||t.id===k.idm){ek=null;return rk()}
+if(!(j>0)||j%1||j>k.jumlah)return alert('Jumlah dipindah harus 1 sampai '+k.jumlah);
+if(t.sisa<j)return alert(`Sisa ${t.id} hanya ${t.sisa}, kurang dari ${j}`);
+if(t.tgl>k.tgl)return alert(`${t.id} baru masuk ${fd(t.tgl)}, setelah tanggal keluar ${fd(k.tgl)}`);
+if(t.exp<k.tgl)return alert(`${t.id} sudah kadaluarsa pada tanggal keluar`);
+if(j===k.jumlah){k.idm=t.id;op({t:'updK',id:k.id,f:{idm:k.idm,jumlah:k.jumlah}})}else{k.jumlah-=j;op({t:'updK',id:k.id,f:{idm:k.idm,jumlah:k.jumlah}});const x={id:uid('k'),idm:t.id,tgl:k.tgl,jumlah:j,untuk:k.untuk};db.keluar.push(x);op({t:'addK',r:x})}
+ek=null;save();toast('Batch diubah ke '+t.id);rk()}
+function fillB(el){const ln=el.closest('.ln'),tg=el.form.tgl.value||today();
+const bs=batches().filter(x=>x.nama===el.value&&x.sisa>0&&x.exp>=tg&&x.tgl<=tg).sort(byExp);
+ln.querySelector('.kb').innerHTML=`<option value="">Otomatis FEFO (tersedia ${n(bs.reduce((a,x)=>a+x.sisa,0))})</option>`+bs.map(x=>`<option value="${x.id}">${esc(x.id)} • ${esc(x.batch)} • sisa ${n(x.sisa)} • exp ${fd(x.exp)}</option>`).join('')}
+function addKeluar(e){e.preventDefault();const F=e.target.elements,tg=F.tgl.value,u=F.u.value.trim(),L=[...e.target.querySelectorAll('.ln')],B=batches(),rows=[];
+if(!L.length)return alert('Tambahkan minimal satu vaksin'),false;
+for(const [i,l] of L.entries()){const q=k=>l.querySelector(`[name=${k}]`).value,v=q('v'),pick=q('b'),j=+q('j');
+if(!(j>0)||j%1)return alert(`Baris ${i+1}: jumlah harus bilangan bulat lebih dari 0`),false;
+let bs=B.filter(x=>x.nama===v&&x.sisa>0&&x.exp>=tg&&x.tgl<=tg).sort(byExp);if(pick)bs=bs.filter(x=>x.id===pick);
+const av=bs.reduce((a,x)=>a+x.sisa,0);
+if(j>av)return alert(`Baris ${i+1}: stok ${v}${pick?' ('+pick+')':''} yang tersedia hanya ${av}`),false;
+let r=j;for(const x of bs){if(!r)break;const m=Math.min(r,x.sisa);x.sisa-=m;rows.push({idm:x.id,tgl:tg,jumlah:m,untuk:u});r-=m}}
+rows.forEach(r=>{const x={id:uid('k'),...r};db.keluar.push(x);op({t:'addK',r:x})});
+save();toast(`${L.length} vaksin keluar tersimpan`);render();return false}
+function delKeluar(id){if(confirm('Hapus catatan keluar ini? Stok akan kembali.')){db.keluar=db.keluar.filter(k=>k.id!==id);op({t:'delK',id});save();render()}}
+
+let KS={v:'',id:'',a:'',b:''};
+function openKartu(v,id){KS={v,id,a:'',b:''};go('kartu')}
+function kdata(){const ms=db.masuk.filter(m=>m.nama===KS.v&&(!KS.id||m.id===KS.id)).sort((a,b)=>a.tgl.localeCompare(b.tgl)),ml=Object.fromEntries(ms.map(m=>[m.id,m])),tx=[];
+db.masuk.forEach((m,i)=>{if(ml[m.id])tx.push({tgl:m.tgl,o:0,i,id:m.id,batch:m.batch,ket:m.sumber,in:m.jumlah,out:0})});
+db.keluar.forEach((k,i)=>{if(ml[k.idm])tx.push({tgl:k.tgl,o:1,i,id:k.idm,batch:ml[k.idm].batch,ket:k.untuk,in:0,out:k.jumlah})});
+tx.sort((a,b)=>a.tgl.localeCompare(b.tgl)||a.o-b.o||a.i-b.i);const sg={};tx.forEach(x=>{sg[x.id]=(sg[x.id]||0)+x.in-x.out;x.sg=sg[x.id]});
+const lo=KS.a,hi=KS.b,rows=tx.filter(x=>(!lo||x.tgl>=lo)&&(!hi||x.tgl<=hi));
+const groups=ms.map(m=>{const r=rows.filter(x=>x.id===m.id),awal=lo?tx.filter(x=>x.id===m.id&&x.tgl<lo).reduce((a,x)=>a+x.in-x.out,0):0,ti=r.reduce((a,x)=>a+x.in,0),to=r.reduce((a,x)=>a+x.out,0);return{m,rows:r,awal,ti,to,akhir:awal+ti-to}}).filter(g=>g.rows.length||g.awal);
+return{ms,rows,groups,awal:groups.reduce((a,g)=>a+g.awal,0),ti:rows.reduce((a,x)=>a+x.in,0),to:rows.reduce((a,x)=>a+x.out,0)}}
+function kartu(){if(!KS.v)KS.v=db.master[0].nama;
+const ms=db.masuk.filter(m=>m.nama===KS.v).sort((a,b)=>a.tgl.localeCompare(b.tgl));
+return `<div class="card"><label>Vaksin<select onchange="KS.v=this.value;KS.id='';render()">${db.master.map(v=>`<option${v.nama===KS.v?' selected':''}>${esc(v.nama)}</option>`).join('')}</select></label>
+<label>ID / batch<select onchange="KS.id=this.value;kb()"><option value="">Semua batch ${esc(KS.v)}</option>${ms.map(m=>`<option value="${m.id}"${m.id===KS.id?' selected':''}>${esc(m.id)} • ${esc(m.batch)} • masuk ${fd(m.tgl)}</option>`).join('')}</select></label>
+<div class="grid2"><label>Dari tanggal<input type="date" value="${KS.a}" onchange="KS.a=this.value;kb()"></label><label>Sampai tanggal<input type="date" value="${KS.b}" onchange="KS.b=this.value;kb()"></label></div></div><div id="kb">${kbody()}</div>`}
+const kb=()=>{$('#kb').innerHTML=kbody()};
+function lokasi(rows){const m={};rows.filter(x=>x.out).forEach(x=>{const k=x.ket.toLowerCase().replace(/[^a-z0-9 ]+/g,' ').replace(/\s+/g,' ').trim(),o=m[k]||(m[k]={nama:x.ket.trim(),kali:0,jml:0,last:''});o.kali++;o.jml+=x.out;if(x.tgl>o.last)o.last=x.tgl});return Object.values(m).sort((a,b)=>b.jml-a.jml||a.nama.localeCompare(b.nama))}
+const lokTab=(rows,judul)=>{const L=lokasi(rows);return L.length?`<div class="kw"><div style="font-weight:700;padding:8px 10px 4px">${judul}</div><table><thead><tr><th>Lokasi / Peruntukan</th><th class="c">Kali</th><th class="c">Terakhir</th><th class="r">Jumlah</th></tr></thead><tbody>${L.map(l=>`<tr><td>${esc(l.nama)}</td><td class="c mt">${l.kali}</td><td class="c mt">${l.last}</td><td class="r ro">${n(l.jml)}</td></tr>`).join('')}<tr><td><b>Total</b></td><td class="c mt">${L.reduce((a,l)=>a+l.kali,0)}</td><td></td><td class="r ro">${n(L.reduce((a,l)=>a+l.jml,0))}</td></tr></tbody></table></div>`:''};
+function kbody(){const d=kdata();
+return `<div class="grid2"><div class="card"><div class="mu">Saldo awal</div><div class="num">${n(d.awal)}</div></div><div class="card"><div class="mu">Saldo akhir</div><div class="num">${n(d.awal+d.ti-d.to)}</div></div>
+<div class="card"><div class="mu">Masuk</div><div class="num g">+${n(d.ti)}</div></div><div class="card"><div class="mu">Keluar</div><div class="num">-${n(d.to)}</div></div></div>`+
+(d.groups.map(g=>{const m=g.m;return `<div class="kc"><div class="kh"><div class="t"><div><h3>${esc(m.nama)}</h3><div>Kartu Stok Vaksin</div></div><div class="lot"><small>Lot ID</small><b>${esc(m.id)}</b></div></div>
+<div class="ki"><div><small>Tgl Terima</small><b>${m.tgl}</b></div><div><small>No Batch</small><b>${esc(m.batch)}</b></div><div><small>Kadaluarsa</small><b>${m.exp}</b></div><div><small>Produsen</small><b>${esc(m.merk)}</b></div><div><small>Satuan (Dosis/Unit)</small><b>${m.dosis} / ${esc(m.satuan)}</b></div></div></div>
+<div class="kd"><button class="btn dk" onclick="exportKartu('${m.id}')">⬇ Download CSV Kartu Stok</button></div>
+<div class="kw"><table><thead><tr><th>Tanggal</th><th class="c">Masuk</th><th class="c">Keluar</th><th>Sumber / Peruntukan</th><th class="r">Saldo Stok</th></tr></thead><tbody>
+${g.awal?`<tr><td colspan="4" class="mt">Saldo awal</td><td class="r">${n(g.awal)}</td></tr>`:''}
+${g.rows.map(x=>`<tr><td>${x.tgl}</td><td class="c ${x.in?'gi':'mt'}">${x.in?n(x.in):'-'}</td><td class="c ${x.out?'ro':'mt'}">${x.out?n(x.out):'-'}</td><td class="mt">${esc(x.ket)}</td><td class="r">${n(x.sg)}</td></tr>`).join('')}
+<tr><td><b>Total</b></td><td class="c gi">${n(g.ti)}</td><td class="c ro">${n(g.to)}</td><td></td><td class="r">${n(g.akhir)}</td></tr></tbody></table></div></div>`}).join('')||'<div class="card mu">Tidak ada transaksi pada rentang ini.</div>')+
+`<button class="btn" onclick="exportKartu()">Ekspor CSV semua yang tampil</button>`}
+function exportKartu(id){const d=kdata(),gs=d.groups.filter(g=>!id||g.m.id===id);dlf(`kartu-${id||KS.v+(KS.id?'-'+KS.id:'')}.csv`,csv([['ID','Batch','Tanggal','Sumber/Peruntukan','Masuk','Keluar','Saldo']].concat(gs.flatMap(g=>g.rows.map(x=>[x.id,x.batch,x.tgl,x.ket,x.in||'',x.out||'',x.sg])))),'text/csv')}
+
+function dlf(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click()}
+function backup(){dlf(`imunstok-cadangan-${today()}.json`,JSON.stringify(db),'application/json')}
+function restore(f){if(!f)return;if(cfg.url)return alert('Matikan sinkronisasi (kosongkan URL) untuk memakai fitur ini.');const r=new FileReader();r.onload=()=>{try{const d=JSON.parse(r.result);
+if(!Array.isArray(d.master)||!Array.isArray(d.masuk)||!Array.isArray(d.keluar))throw 0;
+if(confirm('Ganti semua data di perangkat ini dengan isi cadangan?')){db=d;save();render();toast('Data dipulihkan')}}catch(x){alert('File cadangan tidak valid')}};r.readAsText(f)}
+function resetData(){if(cfg.url)return alert('Matikan sinkronisasi (kosongkan URL) untuk memakai fitur ini.');if(confirm('Hapus semua perubahan dan kembali ke data awal dari DB STOK VAKSIN?')){db=JSON.parse(JSON.stringify(SEED));save();render()}}
+function csv(rows){return '\ufeff'+rows.map(r=>r.map(c=>`"${String(c??'').replace(/"/g,'""')}"`).join(',')).join('\n')}
+function exportCsv(){const b=batches(),ml=Object.fromEntries(b.map(m=>[m.id,m]));
+dlf('masuk.csv',csv([['ID','Tanggal','Vaksin','Merk','Batch','Kadaluarsa','Dosis','Satuan','Jumlah','Sumber','Sisa']].concat(b.map(m=>[m.id,m.tgl,m.nama,m.merk,m.batch,m.exp,m.dosis,m.satuan,m.jumlah,m.sumber,m.sisa]))),'text/csv');
+setTimeout(()=>dlf('keluar.csv',csv([['ID','ID Masuk','Tanggal','Vaksin','Batch','Jumlah','Peruntukan']].concat(db.keluar.map(k=>{const m=ml[k.idm]||{};return[k.id,k.idm,k.tgl,m.nama,m.batch,k.jumlah,k.untuk]}))),'text/csv'),400)}
+render();sync();addEventListener('online',sync);document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
+</script></body></html>
