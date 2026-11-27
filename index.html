@@ -72,8 +72,8 @@ const byExp=(a,b)=>a.exp.localeCompare(b.exp);
 const uid=p=>p+Date.now().toString(36)+Math.random().toString(36).slice(2,5);
 const toast=t=>{const e=$('#toast');e.textContent=t;e.style.opacity=1;setTimeout(()=>e.style.opacity=0,2000)};
 // Stok selalu dihitung dari transaksi: Masuk - Keluar (tidak ada angka stok tersimpan terpisah)
-const CK='imunstok.cfg',QK='imunstok.q';
-let cfg=JSON.parse(localStorage.getItem(CK)||'{}'),Q=JSON.parse(localStorage.getItem(QK)||'[]'),busy=0,st='',tm;
+const CK='imunstok.cfg',QK='imunstok.q',APP_URL='https://script.google.com/macros/s/AKfycbw0KZb5KJWPpLsK0Iss0SWGwkaBoEnTrsGyyLEIR2wBv3-_gM3R1r2wRJJp3cFRafgkGg/exec';
+let cfg=JSON.parse(localStorage.getItem(CK)||'{}');cfg.url=cfg.tok?APP_URL:'';let Q=JSON.parse(localStorage.getItem(QK)||'[]'),busy=0,st='',tm;
 function setSt(s){if(s!==undefined)st=s;const e=$('#st');if(e)e.textContent=st;const h=$('#pend');if(h)h.textContent=Q.length&&cfg.url?Q.length+' belum terkirim':''}
 const saveQ=()=>{localStorage.setItem(QK,JSON.stringify(Q));setSt()};
 const op=o=>{if(!cfg.url)return;Q.push(o);saveQ();clearTimeout(tm);tm=setTimeout(sync,300)};
@@ -87,7 +87,7 @@ if(sent.some((o,i)=>r.res[i]!=='ok'))alert('Sebagian catatan ditolak karena ID s
 if(view==='beranda'||view==='stok')render();else rk()}
 catch(e){setSt('Belum tersambung ('+e.message+'). Data aman di perangkat dan akan dikirim nanti.')}
 finally{busy=0}if(ok&&Q.length)sync()}
-function saveCfg(){cfg={url:$('#su').value.trim(),tok:$('#sk').value.trim()};localStorage.setItem(CK,JSON.stringify(cfg));sync()}
+function saveCfg(){{const t=$('#sk').value.trim();cfg={url:t?APP_URL:'',tok:t}}localStorage.setItem(CK,JSON.stringify(cfg));sync()}
 const batches=()=>{const u={};db.keluar.forEach(k=>u[k.idm]=(u[k.idm]||0)+k.jumlah);return db.masuk.map(m=>({...m,sisa:m.jumlah-(u[m.id]||0)}))};
 const stokV=()=>{const b=batches();return db.master.map(v=>{const bs=b.filter(x=>x.nama===v.nama);return{...v,bs,total:bs.reduce((a,x)=>a+x.sisa,0)}})};
 const opts=a=>a.map(x=>`<option>${esc(x)}</option>`).join('');
@@ -109,7 +109,7 @@ return `<div class="hero"><div class="mu">Total Stok Aktif</div><div class="big"
 <div class="grid2"><button class="btn pr" onclick="go('masuk')">＋ Catat Masuk</button><button class="btn" onclick="go('keluar')">－ Catat Keluar</button></div>
 <h2>Peringatan Kadaluarsa (FEFO)</h2>${fefo.map(fe).join('')||'<div class="card mu">Belum ada stok aktif.</div>'}
 ${low.length?`<h2>Di Bawah Batas Minimum</h2>`+low.map(v=>`<div class="card row"><div><b>${esc(v.nama)}</b><div class="mu">Minimum ${v.min}</div></div><span class="pill r">Sisa ${n(v.total)}</span></div>`).join(''):''}
-<h2>Sinkronisasi Spreadsheet</h2><div class="card"><label>URL Web App<input id="su" value="${esc(cfg.url||'')}" placeholder="https://script.google.com/macros/s/.../exec"></label><label>Kode rahasia<input id="sk" type="password" value="${esc(cfg.tok||'')}"></label><button class="btn pr" onclick="saveCfg()">Simpan &amp; Sinkronkan</button><div class="mu" id="st" style="margin-top:8px">${esc(st)}</div></div>
+<h2>Sinkronisasi Spreadsheet</h2><div class="card"><label>Kode rahasia<input id="sk" type="password" value="${esc(cfg.tok||'')}"></label><button class="btn pr" onclick="saveCfg()">Simpan &amp; Sinkronkan</button><div class="mu" id="st" style="margin-top:8px">${esc(st)}</div></div>
 <h2>Data</h2><div class="card"><div class="mu" style="margin-bottom:10px">Cadangan lokal. Saat sinkronisasi aktif, data utama ada di spreadsheet.</div>
 <div class="grid2"><button class="btn" onclick="backup()">Cadangkan (JSON)</button><button class="btn" onclick="$('#rf').click()">Pulihkan</button><button class="btn" onclick="exportCsv()">Ekspor CSV</button><button class="btn" onclick="resetData()">Kembali ke data awal</button></div>
 <input type="file" id="rf" accept=".json" hidden onchange="restore(this.files[0])"></div>`}
@@ -209,23 +209,23 @@ function lokasi(rows){const m={};rows.filter(x=>x.out).forEach(x=>{const k=x.ket
 const lokTab=(rows,judul)=>{const L=lokasi(rows);return L.length?`<div class="kw"><div style="font-weight:700;padding:8px 10px 4px">${judul}</div><table><thead><tr><th>Lokasi / Peruntukan</th><th class="c">Kali</th><th class="c">Terakhir</th><th class="r">Jumlah</th></tr></thead><tbody>${L.map(l=>`<tr><td>${esc(l.nama)}</td><td class="c mt">${l.kali}</td><td class="c mt">${l.last}</td><td class="r ro">${n(l.jml)}</td></tr>`).join('')}<tr><td><b>Total</b></td><td class="c mt">${L.reduce((a,l)=>a+l.kali,0)}</td><td></td><td class="r ro">${n(L.reduce((a,l)=>a+l.jml,0))}</td></tr></tbody></table></div>`:''};
 function kbody(){const d=kdata();
 return `<div class="grid2"><div class="card"><div class="mu">Saldo awal</div><div class="num">${n(d.awal)}</div></div><div class="card"><div class="mu">Saldo akhir</div><div class="num">${n(d.awal+d.ti-d.to)}</div></div>
-<div class="card"><div class="mu">Masuk</div><div class="num g">+${n(d.ti)}</div></div><div class="card"><div class="mu">Keluar</div><div class="num">-${n(d.to)}</div></div></div>`+
+<div class="card"><div class="mu">Masuk</div><div class="num g">+${n(d.ti)}</div></div><div class="card"><div class="mu">Keluar</div><div class="num">-${n(d.to)}</div></div></div>`+(d.groups.length>1?`<div class="kc">${lokTab(d.groups.flatMap(g=>g.rows),'Rincian lokasi penggunaan semua batch '+esc(KS.v))}</div>`:'')+
 (d.groups.map(g=>{const m=g.m;return `<div class="kc"><div class="kh"><div class="t"><div><h3>${esc(m.nama)}</h3><div>Kartu Stok Vaksin</div></div><div class="lot"><small>Lot ID</small><b>${esc(m.id)}</b></div></div>
 <div class="ki"><div><small>Tgl Terima</small><b>${m.tgl}</b></div><div><small>No Batch</small><b>${esc(m.batch)}</b></div><div><small>Kadaluarsa</small><b>${m.exp}</b></div><div><small>Produsen</small><b>${esc(m.merk)}</b></div><div><small>Satuan (Dosis/Unit)</small><b>${m.dosis} / ${esc(m.satuan)}</b></div></div></div>
 <div class="kd"><button class="btn dk" onclick="exportKartu('${m.id}')">⬇ Download CSV Kartu Stok</button></div>
 <div class="kw"><table><thead><tr><th>Tanggal</th><th class="c">Masuk</th><th class="c">Keluar</th><th>Sumber / Peruntukan</th><th class="r">Saldo Stok</th></tr></thead><tbody>
 ${g.awal?`<tr><td colspan="4" class="mt">Saldo awal</td><td class="r">${n(g.awal)}</td></tr>`:''}
 ${g.rows.map(x=>`<tr><td>${x.tgl}</td><td class="c ${x.in?'gi':'mt'}">${x.in?n(x.in):'-'}</td><td class="c ${x.out?'ro':'mt'}">${x.out?n(x.out):'-'}</td><td class="mt">${esc(x.ket)}</td><td class="r">${n(x.sg)}</td></tr>`).join('')}
-<tr><td><b>Total</b></td><td class="c gi">${n(g.ti)}</td><td class="c ro">${n(g.to)}</td><td></td><td class="r">${n(g.akhir)}</td></tr></tbody></table></div></div>`}).join('')||'<div class="card mu">Tidak ada transaksi pada rentang ini.</div>')+
+<tr><td><b>Total</b></td><td class="c gi">${n(g.ti)}</td><td class="c ro">${n(g.to)}</td><td></td><td class="r">${n(g.akhir)}</td></tr></tbody></table></div>${lokTab(g.rows,'Rincian lokasi penggunaan '+esc(m.id))}</div>`}).join('')||'<div class="card mu">Tidak ada transaksi pada rentang ini.</div>')+
 `<button class="btn" onclick="exportKartu()">Ekspor CSV semua yang tampil</button>`}
 function exportKartu(id){const d=kdata(),gs=d.groups.filter(g=>!id||g.m.id===id);dlf(`kartu-${id||KS.v+(KS.id?'-'+KS.id:'')}.csv`,csv([['ID','Batch','Tanggal','Sumber/Peruntukan','Masuk','Keluar','Saldo']].concat(gs.flatMap(g=>g.rows.map(x=>[x.id,x.batch,x.tgl,x.ket,x.in||'',x.out||'',x.sg])))),'text/csv')}
 
 function dlf(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click()}
 function backup(){dlf(`imunstok-cadangan-${today()}.json`,JSON.stringify(db),'application/json')}
-function restore(f){if(!f)return;if(cfg.url)return alert('Matikan sinkronisasi (kosongkan URL) untuk memakai fitur ini.');const r=new FileReader();r.onload=()=>{try{const d=JSON.parse(r.result);
+function restore(f){if(!f)return;if(cfg.url)return alert('Matikan sinkronisasi (kosongkan Kode rahasia lalu simpan) untuk memakai fitur ini.');const r=new FileReader();r.onload=()=>{try{const d=JSON.parse(r.result);
 if(!Array.isArray(d.master)||!Array.isArray(d.masuk)||!Array.isArray(d.keluar))throw 0;
 if(confirm('Ganti semua data di perangkat ini dengan isi cadangan?')){db=d;save();render();toast('Data dipulihkan')}}catch(x){alert('File cadangan tidak valid')}};r.readAsText(f)}
-function resetData(){if(cfg.url)return alert('Matikan sinkronisasi (kosongkan URL) untuk memakai fitur ini.');if(confirm('Hapus semua perubahan dan kembali ke data awal dari DB STOK VAKSIN?')){db=JSON.parse(JSON.stringify(SEED));save();render()}}
+function resetData(){if(cfg.url)return alert('Matikan sinkronisasi (kosongkan Kode rahasia lalu simpan) untuk memakai fitur ini.');if(confirm('Hapus semua perubahan dan kembali ke data awal dari DB STOK VAKSIN?')){db=JSON.parse(JSON.stringify(SEED));save();render()}}
 function csv(rows){return '\ufeff'+rows.map(r=>r.map(c=>`"${String(c??'').replace(/"/g,'""')}"`).join(',')).join('\n')}
 function exportCsv(){const b=batches(),ml=Object.fromEntries(b.map(m=>[m.id,m]));
 dlf('masuk.csv',csv([['ID','Tanggal','Vaksin','Merk','Batch','Kadaluarsa','Dosis','Satuan','Jumlah','Sumber','Sisa']].concat(b.map(m=>[m.id,m.tgl,m.nama,m.merk,m.batch,m.exp,m.dosis,m.satuan,m.jumlah,m.sumber,m.sisa]))),'text/csv');
