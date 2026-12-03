@@ -31,6 +31,8 @@ nav{position:fixed;bottom:0;left:0;right:0;height:64px;background:#f7f9fbee;back
 nav a{flex:1;max-width:120px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:11px;color:var(--m);cursor:pointer;gap:2px}
 nav a span{font-size:20px;line-height:22px}nav a.on{color:var(--p);font-weight:700}
 #pend:empty{display:none}
+.pw{display:flex;gap:8px;align-items:flex-end;margin-bottom:10px}.pw label{flex:1;margin:0}.pw .btn{width:auto;white-space:nowrap}
+.stb{margin-top:8px;padding:8px 10px;border-radius:8px;font-size:12px;line-height:16px;background:#e6e8ea;color:var(--m)}.stb:empty{display:none}.stb.ok{background:var(--gc);color:var(--g)}.stb.bad{background:var(--ec);color:#93000a;font-weight:600}.stb.wa{background:var(--ac);color:var(--a)}
 body.wide{max-width:1100px}
 .kc{background:#fff;border-radius:12px;overflow:hidden;margin-bottom:16px;box-shadow:0 1px 3px #0001}
 .kh{background:#05966b;color:#fff;padding:20px 24px}
@@ -62,6 +64,18 @@ const K='imunstok.v1',$=s=>document.querySelector(s);
 let db;try{db=JSON.parse(localStorage.getItem(K))}catch(e){}
 if(!db||!db.masuk)db=JSON.parse(JSON.stringify(SEED));
 const save=()=>localStorage.setItem(K,JSON.stringify(db));
+// Jenis vaksin tambahan (mis. Hexavalen): disimpan di perangkat + otomatis dikenali dari data masuk di spreadsheet
+const VK='imunstok.vx';let XV=[];try{XV=JSON.parse(localStorage.getItem(VK)||'[]')}catch(e){}
+function mergeV(){const has=x=>db.master.some(v=>v.nama.toLowerCase()===x.toLowerCase());
+XV.forEach(v=>{if(!has(v.nama))db.master.push({id:v.id,nama:v.nama,min:v.min})});
+db.masuk.forEach(m=>{if(m.nama&&!has(m.nama)){const x=XV.find(v=>v.nama.toLowerCase()===m.nama.toLowerCase());db.master.push({id:'V-'+m.nama,nama:m.nama,min:x?x.min:0})}})}
+// Normalisasi tanggal apa pun (mis. 'Fri Sep 04 2026 00:00:00 GMT+0800 ...') menjadi YYYY-MM-DD
+function nd(v){v=String(v==null?'':v).trim();if(/^\d{4}-\d{2}-\d{2}$/.test(v)||!v)return v;
+const M=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],m=v.match(/([A-Z][a-z]{2}) (\d{1,2}) (\d{4})/);
+if(m&&M.indexOf(m[1])>=0)return m[3]+'-'+String(M.indexOf(m[1])+1).padStart(2,'0')+'-'+m[2].padStart(2,'0');
+const d=new Date(v);return isNaN(d)?v:d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
+function normDb(d){(d.masuk||[]).forEach(m=>{m.tgl=nd(m.tgl);m.exp=nd(m.exp)});(d.keluar||[]).forEach(k=>{k.tgl=nd(k.tgl)});return d}
+normDb(db);mergeV();
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const n=x=>Number(x).toLocaleString('id-ID');
 const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
@@ -72,22 +86,23 @@ const byExp=(a,b)=>a.exp.localeCompare(b.exp);
 const uid=p=>p+Date.now().toString(36)+Math.random().toString(36).slice(2,5);
 const toast=t=>{const e=$('#toast');e.textContent=t;e.style.opacity=1;setTimeout(()=>e.style.opacity=0,2000)};
 // Stok selalu dihitung dari transaksi: Masuk - Keluar (tidak ada angka stok tersimpan terpisah)
-const CK='imunstok.cfg',QK='imunstok.q',APP_URL='https://script.google.com/macros/s/AKfycbw0KZb5KJWPpLsK0Iss0SWGwkaBoEnTrsGyyLEIR2wBv3-_gM3R1r2wRJJp3cFRafgkGg/exec';
-let cfg=JSON.parse(localStorage.getItem(CK)||'{}');cfg.url=cfg.tok?APP_URL:'';let Q=JSON.parse(localStorage.getItem(QK)||'[]'),busy=0,st='',tm;
-function setSt(s){if(s!==undefined)st=s;const e=$('#st');if(e)e.textContent=st;const h=$('#pend');if(h)h.textContent=Q.length&&cfg.url?Q.length+' belum terkirim':''}
+const CK='imunstok.cfg',QK='imunstok.q',APP_URL='https://script.google.com/macros/s/AKfycbzYRWtMss4mafbjt9jYTcVi38x6vuJR6Izs2EC1qZPkTOSRuMXlPNwjWuE-09t5nMOJ/exec';
+let cfg=JSON.parse(localStorage.getItem(CK)||'{}');cfg.url=cfg.tok?APP_URL:'';let Q=JSON.parse(localStorage.getItem(QK)||'[]'),busy=0,st='',sc='',tm;
+function setSt(s,c){if(s!==undefined){st=s;sc=c||''}const e=$('#st');if(e){e.textContent=st;e.className='stb '+sc}const h=$('#pend');if(h){if(sc==='bad'&&cfg.url){h.textContent='⚠ Kode salah';h.className='pill r'}else{h.textContent=Q.length&&cfg.url?Q.length+' belum terkirim':'';h.className='pill a'}}}
 const saveQ=()=>{localStorage.setItem(QK,JSON.stringify(Q));setSt()};
 const op=o=>{if(!cfg.url)return;Q.push(o);saveQ();clearTimeout(tm);tm=setTimeout(sync,300)};
 async function sync(){if(!cfg.url||busy)return;busy=1;let ok=0;setSt('Menyinkronkan…');
 try{const sent=Q.slice(),r=await(await fetch(cfg.url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({token:cfg.tok,ops:sent})})).json();
-if(!r.ok)throw new Error(r.err);
+if(!r.ok){const e=new Error(r.err||'ditolak server');e.srv=1;throw e}
 Q=Q.slice(sent.length);saveQ();ok=1;
-if(!r.data.master.length)setSt('Spreadsheet masih kosong; data di perangkat tidak diganti.');
-else{if(!Q.length){db=r.data;save()}setSt('Tersinkron '+new Date().toLocaleTimeString('id-ID'))}
-if(sent.some((o,i)=>r.res[i]!=='ok'))alert('Sebagian catatan ditolak karena ID sudah dipakai perangkat lain. Data diganti dengan versi spreadsheet; input ulang bila perlu.');
+if(!r.data.master.length)setSt('✔ Kode rahasia benar. Spreadsheet masih kosong; data di perangkat tidak diganti.','ok');
+else{if(!Q.length){db=normDb(r.data);mergeV();save()}setSt('✔ Kode rahasia benar. Tersinkron '+new Date().toLocaleTimeString('id-ID'),'ok')}
+if(sent.some((o,i)=>r.res[i]!=='ok'))alert('Sebagian catatan ditolak server:\n'+sent.map((o,i)=>[o,r.res[i]]).filter(x=>x[1]!=='ok').map(x=>'• '+x[0].t+' ('+((x[0].r&&(x[0].r.nama||x[0].r.id))||x[0].id||'')+') → '+x[1]).join('\n')+'\n\ndup = ID sudah ada di spreadsheet; err = ditolak/tidak dikenali server. Data diganti dengan versi spreadsheet; input ulang bila perlu.');
 if(view==='beranda'||view==='stok')render();else rk()}
-catch(e){setSt('Belum tersambung ('+e.message+'). Data aman di perangkat dan akan dikirim nanti.')}
+catch(e){if(e.srv)setSt('✘ Kode rahasia SALAH atau ditolak server ('+e.message+'). Data belum terkirim tapi tetap aman di perangkat. Perbaiki kode lalu tekan Simpan & Sinkronkan.','bad');else setSt('⚠ Belum tersambung ke internet/server ('+e.message+'). Kode belum bisa diperiksa. Data aman di perangkat dan akan dikirim nanti.','wa')}
 finally{busy=0}if(ok&&Q.length)sync()}
-function saveCfg(){{const t=$('#sk').value.trim();cfg={url:t?APP_URL:'',tok:t}}localStorage.setItem(CK,JSON.stringify(cfg));sync()}
+function saveCfg(){{const t=$('#sk').value.trim();cfg={url:t?APP_URL:'',tok:t}}localStorage.setItem(CK,JSON.stringify(cfg));if(!cfg.url){setSt('Sinkronisasi dimatikan (kode kosong).','');return}setSt('Memeriksa kode rahasia…','wa');sync()}
+function tglPw(){const i=$('#sk'),b=$('#tp'),h=i.type==='password';i.type=h?'text':'password';b.textContent=h?'🙈 Sembunyikan':'👁 Lihat'}
 const batches=()=>{const u={};db.keluar.forEach(k=>u[k.idm]=(u[k.idm]||0)+k.jumlah);return db.masuk.map(m=>({...m,sisa:m.jumlah-(u[m.id]||0)}))};
 const stokV=()=>{const b=batches();return db.master.map(v=>{const bs=b.filter(x=>x.nama===v.nama);return{...v,bs,total:bs.reduce((a,x)=>a+x.sisa,0)}})};
 const opts=a=>a.map(x=>`<option>${esc(x)}</option>`).join('');
@@ -109,12 +124,18 @@ return `<div class="hero"><div class="mu">Total Stok Aktif</div><div class="big"
 <div class="grid2"><button class="btn pr" onclick="go('masuk')">＋ Catat Masuk</button><button class="btn" onclick="go('keluar')">－ Catat Keluar</button></div>
 <h2>Peringatan Kadaluarsa (FEFO)</h2>${fefo.map(fe).join('')||'<div class="card mu">Belum ada stok aktif.</div>'}
 ${low.length?`<h2>Di Bawah Batas Minimum</h2>`+low.map(v=>`<div class="card row"><div><b>${esc(v.nama)}</b><div class="mu">Minimum ${v.min}</div></div><span class="pill r">Sisa ${n(v.total)}</span></div>`).join(''):''}
-<h2>Sinkronisasi Spreadsheet</h2><div class="card"><label>Kode rahasia<input id="sk" type="password" value="${esc(cfg.tok||'')}"></label><button class="btn pr" onclick="saveCfg()">Simpan &amp; Sinkronkan</button><div class="mu" id="st" style="margin-top:8px">${esc(st)}</div></div>
+<h2>Sinkronisasi Spreadsheet</h2><div class="card"><div class="pw"><label>Kode rahasia<input id="sk" type="password" value="${esc(cfg.tok||'')}" autocomplete="off"></label><button type="button" class="btn" id="tp" onclick="tglPw()">👁 Lihat</button></div><button class="btn pr" onclick="saveCfg()">Simpan &amp; Sinkronkan</button><div class="stb ${sc}" id="st">${esc(st)}</div></div>
 <h2>Data</h2><div class="card"><div class="mu" style="margin-bottom:10px">Cadangan lokal. Saat sinkronisasi aktif, data utama ada di spreadsheet.</div>
 <div class="grid2"><button class="btn" onclick="backup()">Cadangkan (JSON)</button><button class="btn" onclick="$('#rf').click()">Pulihkan</button><button class="btn" onclick="exportCsv()">Ekspor CSV</button><button class="btn" onclick="resetData()">Kembali ke data awal</button></div>
 <input type="file" id="rf" accept=".json" hidden onchange="restore(this.files[0])"></div>`}
 
-function stok(){const sel=`<div class="card mu">Akhir bulan: isi kolom <b>Fisik</b> di tiap batch untuk mencocokkan dengan stok sebenarnya. Kalau ada selisih, perbaiki lewat <b>Ubah batch</b> di riwayat Keluar.</div>`;
+function addVaksin(e){e.preventDefault();const F=e.target.elements,nama=F.nv.value.trim().replace(/\s+/g,' '),min=+F.mn.value;
+if(!nama)return alert('Nama vaksin wajib diisi'),false;
+if(!/^[A-Za-z0-9][A-Za-z0-9 \-]*$/.test(nama))return alert('Nama vaksin hanya huruf, angka, spasi, atau tanda hubung'),false;
+if(db.master.some(v=>v.nama.toLowerCase()===nama.toLowerCase()))return alert('Vaksin "'+nama+'" sudah ada'),false;
+if(!(min>=0)||min%1)return alert('Batas minimum harus bilangan bulat 0 atau lebih'),false;
+const v={id:'V-'+Date.now(),nama,min};db.master.push(v);XV.push(v);localStorage.setItem(VK,JSON.stringify(XV));op({t:'addV',r:v});save();toast('Vaksin '+nama+' ditambahkan');render();return false}
+function stok(){const sel=`<details class="card"><summary class="row"><b>＋ Tambah Jenis Vaksin Baru</b><span class="mu">ketuk</span></summary><form onsubmit="return addVaksin(event)" style="margin-top:10px"><label>Nama vaksin<input name="nv" placeholder="mis. Hexavalen" required></label><label>Batas minimum stok (vial/tube)<input name="mn" type="number" min="0" step="1" value="30" inputmode="numeric" required></label><button class="btn pr">Simpan Vaksin</button><div class="mu" style="margin-top:8px">Setelah disimpan, vaksin muncul di menu Masuk, Keluar, dan Kartu. Jika sinkronisasi aktif, vaksin juga otomatis tersimpan di sheet Master.</div></form></details><div class="card mu">Akhir bulan: isi kolom <b>Fisik</b> di tiap batch untuk mencocokkan dengan stok sebenarnya. Kalau ada selisih, perbaiki lewat <b>Ubah batch</b> di riwayat Keluar.</div>`;
 return sel+stokV().map(v=>{const low=v.total<v.min,a=v.bs.slice().sort(byExp);
 return `<details class="card"><summary class="row"><div><b>${esc(v.nama)}</b><div class="mu">Minimum ${v.min} • ${a.filter(x=>x.sisa>0).length} batch aktif</div></div><div style="text-align:right"><div class="num">${n(v.total)}</div><span class="pill ${low?'r':'g'}">${low?'Menipis':'Aman'}</span></div></summary>
 <div class="bar"><i style="width:${Math.min(100,v.min?v.total/v.min*100:100)}%"></i></div>
@@ -212,20 +233,43 @@ return `<div class="grid2"><div class="card"><div class="mu">Saldo awal</div><di
 <div class="card"><div class="mu">Masuk</div><div class="num g">+${n(d.ti)}</div></div><div class="card"><div class="mu">Keluar</div><div class="num">-${n(d.to)}</div></div></div>`+
 (d.groups.map(g=>{const m=g.m;return `<div class="kc"><div class="kh"><div class="t"><div><h3>${esc(m.nama)}</h3><div>Kartu Stok Vaksin</div></div><div class="lot"><small>Lot ID</small><b>${esc(m.id)}</b></div></div>
 <div class="ki"><div><small>Tgl Terima</small><b>${m.tgl}</b></div><div><small>No Batch</small><b>${esc(m.batch)}</b></div><div><small>Kadaluarsa</small><b>${m.exp}</b></div><div><small>Produsen</small><b>${esc(m.merk)}</b></div><div><small>Satuan (Dosis/Unit)</small><b>${m.dosis} / ${esc(m.satuan)}</b></div></div></div>
-<div class="kd"><button class="btn dk" onclick="exportKartu('${m.id}')">⬇ Download CSV Kartu Stok</button></div>
+<div class="kd"><button class="btn dk" onclick="cetakKartu('${m.id}')">⬇ Download PDF Kartu Stok</button></div>
 <div class="kw"><table><thead><tr><th>Tanggal</th><th class="c">Masuk</th><th class="c">Keluar</th><th>Sumber / Peruntukan</th><th class="r">Saldo Stok</th></tr></thead><tbody>
 ${g.awal?`<tr><td colspan="4" class="mt">Saldo awal</td><td class="r">${n(g.awal)}</td></tr>`:''}
 ${g.rows.map(x=>`<tr><td>${x.tgl}</td><td class="c ${x.in?'gi':'mt'}">${x.in?n(x.in):'-'}</td><td class="c ${x.out?'ro':'mt'}">${x.out?n(x.out):'-'}</td><td class="mt">${esc(x.ket)}</td><td class="r">${n(x.sg)}</td></tr>`).join('')}
 <tr><td><b>Total</b></td><td class="c gi">${n(g.ti)}</td><td class="c ro">${n(g.to)}</td><td></td><td class="r">${n(g.akhir)}</td></tr></tbody></table></div></div>`}).join('')||'<div class="card mu">Tidak ada transaksi pada rentang ini.</div>')+
-`<button class="btn" onclick="exportKartu()">Ekspor CSV semua yang tampil</button>`}
+`<button class="btn" onclick="cetakKartu()">Download PDF semua yang tampil (1 halaman per batch)</button>`}
+// PDF kartu stok: 1/2 folio landscape (215 x 165 mm), hitam-putih, 1 kartu per No. Batch
+const PDFCSS=`@page{size:165mm 215mm;margin:7mm 8mm}*{box-sizing:border-box;color:#000!important;background:#fff!important}
+body{margin:0;font:11px/1.35 Arial,Helvetica,sans-serif}.kc{padding-right:3px;page-break-after:always;break-after:page}.kc:last-child{page-break-after:auto;break-after:auto}
+.kh{border:1.5px solid #000;padding:7px 10px;margin-bottom:6px}.t{display:flex;justify-content:space-between;align-items:flex-start}
+h3{margin:0;font-size:20px;line-height:22px}.lot{text-align:right}.lot b{display:block;font-size:16px}small{display:block;font-size:9px}
+.ki{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;border-top:1px solid #000;margin-top:6px;padding-top:6px}.ki b{font-size:11px}
+table{width:100%;border-collapse:collapse}thead{display:table-header-group}tr{page-break-inside:avoid;break-inside:avoid}
+th{border:1px solid #000;border-bottom:1.5px solid #000;padding:4px 6px;text-align:left;font-weight:700}td{border:1px solid #000;padding:3px 6px}
+.c{text-align:center}.r{text-align:right;font-weight:700}.tot td{font-weight:700;border-top:1.5px solid #000}`;
+function kartuPdfHtml(id){const d=kdata(),gs=d.groups.filter(g=>!id||g.m.id===id);
+if(!gs.length)return '';
+return '<!doctype html><html><head><meta charset="utf-8"><title>Kartu Stok '+esc(id||KS.v)+'</title><style>'+PDFCSS+'</style></head><body>'+gs.map(g=>{const m=g.m;
+return `<div class="kc"><div class="kh"><div class="t"><div><h3>${esc(m.nama)}</h3><div>Kartu Stok Vaksin</div></div><div class="lot"><small>Lot ID</small><b>${esc(m.id)}</b></div></div>
+<div class="ki"><div><small>Tgl Terima</small><b>${m.tgl}</b></div><div><small>No Batch</small><b>${esc(m.batch)}</b></div><div><small>Kadaluarsa</small><b>${m.exp}</b></div><div><small>Produsen</small><b>${esc(m.merk)}</b></div><div><small>Satuan (Dosis/Unit)</small><b>${m.dosis} / ${esc(m.satuan)}</b></div></div></div>
+<table><thead><tr><th>Tanggal</th><th class="c">Masuk</th><th class="c">Keluar</th><th>Sumber / Peruntukan</th><th class="r">Saldo Stok</th></tr></thead><tbody>
+${g.awal?`<tr><td colspan="4">Saldo awal</td><td class="r">${n(g.awal)}</td></tr>`:''}
+${g.rows.map(x=>`<tr><td>${x.tgl}</td><td class="c">${x.in?n(x.in):'-'}</td><td class="c">${x.out?n(x.out):'-'}</td><td>${esc(x.ket)}</td><td class="r">${n(x.sg)}</td></tr>`).join('')}
+<tr class="tot"><td>Total</td><td class="c">${n(g.ti)}</td><td class="c">${n(g.to)}</td><td></td><td class="r">${n(g.akhir)}</td></tr></tbody></table></div>`}).join('')+'<\/body><\/html>'}
+function cetakKartu(id){const h=kartuPdfHtml(id);if(!h)return alert('Tidak ada data kartu stok untuk dicetak');
+const fr=document.createElement('iframe');fr.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0';document.body.appendChild(fr);
+fr.contentDocument.open();fr.contentDocument.write(h);fr.contentDocument.close();
+setTimeout(()=>{fr.contentWindow.focus();fr.contentWindow.print();setTimeout(()=>fr.remove(),60000)},300);
+toast('Pilih "Simpan sebagai PDF" pada jendela cetak')}
 function exportKartu(id){const d=kdata(),gs=d.groups.filter(g=>!id||g.m.id===id);dlf(`kartu-${id||KS.v+(KS.id?'-'+KS.id:'')}.csv`,csv([['ID','Batch','Tanggal','Sumber/Peruntukan','Masuk','Keluar','Saldo']].concat(gs.flatMap(g=>g.rows.map(x=>[x.id,x.batch,x.tgl,x.ket,x.in||'',x.out||'',x.sg])))),'text/csv')}
 
 function dlf(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click()}
 function backup(){dlf(`imunstok-cadangan-${today()}.json`,JSON.stringify(db),'application/json')}
 function restore(f){if(!f)return;if(cfg.url)return alert('Matikan sinkronisasi (kosongkan Kode rahasia lalu simpan) untuk memakai fitur ini.');const r=new FileReader();r.onload=()=>{try{const d=JSON.parse(r.result);
 if(!Array.isArray(d.master)||!Array.isArray(d.masuk)||!Array.isArray(d.keluar))throw 0;
-if(confirm('Ganti semua data di perangkat ini dengan isi cadangan?')){db=d;save();render();toast('Data dipulihkan')}}catch(x){alert('File cadangan tidak valid')}};r.readAsText(f)}
-function resetData(){if(cfg.url)return alert('Matikan sinkronisasi (kosongkan Kode rahasia lalu simpan) untuk memakai fitur ini.');if(confirm('Hapus semua perubahan dan kembali ke data awal dari DB STOK VAKSIN?')){db=JSON.parse(JSON.stringify(SEED));save();render()}}
+if(confirm('Ganti semua data di perangkat ini dengan isi cadangan?')){db=d;mergeV();save();render();toast('Data dipulihkan')}}catch(x){alert('File cadangan tidak valid')}};r.readAsText(f)}
+function resetData(){if(cfg.url)return alert('Matikan sinkronisasi (kosongkan Kode rahasia lalu simpan) untuk memakai fitur ini.');if(confirm('Hapus semua perubahan dan kembali ke data awal dari DB STOK VAKSIN?')){db=JSON.parse(JSON.stringify(SEED));mergeV();save();render()}}
 function csv(rows){return '\ufeff'+rows.map(r=>r.map(c=>`"${String(c??'').replace(/"/g,'""')}"`).join(',')).join('\n')}
 function exportCsv(){const b=batches(),ml=Object.fromEntries(b.map(m=>[m.id,m]));
 dlf('masuk.csv',csv([['ID','Tanggal','Vaksin','Merk','Batch','Kadaluarsa','Dosis','Satuan','Jumlah','Sumber','Sisa']].concat(b.map(m=>[m.id,m.tgl,m.nama,m.merk,m.batch,m.exp,m.dosis,m.satuan,m.jumlah,m.sumber,m.sisa]))),'text/csv');
